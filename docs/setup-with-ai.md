@@ -1,9 +1,9 @@
 # 让 AI 帮你装好、配好 Aelios
 
-这份说明是写给 AI 看的。你用 Claude Code、Codex、Cursor 这类能跑命令的 AI，把下面这段话发给它就行：
+这份说明是写给 AI 看的。你用 Claude Code、Codex、Cursor 这类能跑命令的 AI，或者连上了 Cloudflare MCP 的 AI，把下面这段话发给它就行：
 
 ```text
-帮我装好、配好 Aelios（我的 AI 记忆网关）。先读 https://raw.githubusercontent.com/Aelios-project/Aelios/main/docs/setup-with-ai.md ，照着做。需要我在浏览器里点、或者需要我自己填 key 的时候，停下来告诉我去哪儿填。
+帮我装好、配好 Aelios（我的 AI 记忆网关）。先读 https://git.dan9.si/Aelios-project/Aelios/raw/branch/main/docs/setup-with-ai.md ，照着做。需要我在浏览器里点、或者需要我自己填 key 的时候，停下来告诉我去哪儿填。
 ```
 
 从零开始也行，已经装过的也行。配完你会拿到三样东西，填进你平时用的聊天软件就能用：
@@ -18,6 +18,8 @@
 
 你自己要动手的只有这几件：在浏览器里点「允许」，让 AI 登录 Cloudflare（新装要点两次，一次部署、一次配网关；装过的点一次）；把模型的 key 存进 Cloudflare 后台，key 不经过 AI。其余的，包括部署、生成 Cloudflare 的令牌、配助手、导入以前的记忆，都交给 AI。
 
+AI 连着 Cloudflare MCP 的话更省事：连 MCP 时授权一次就够，不用装命令行、不用再登录；新装的话部署改成你在 Cloudflare 后台点几下导入。
+
 ---
 
 ## 给 AI：先守这几条
@@ -26,6 +28,7 @@
 - **别让用户把凭证贴进对话**：模型厂商的 key、Cloudflare API Token、GitHub Token 都不行。厂商的 key 由用户自己存进 Cloudflare 后台（第 4 步）。唯一的例外是 Aelios 自己的访问钥匙 `CHATBOX_API_KEY`：它本来就要填进用户的客户端，用户愿意给你就收。
 - **你生成的 Cloudflare 令牌别打印、别写进文件**，用管道直接存进 Worker（第 5 步的命令就是这么写的）。
 - **没经用户同意，别删、别换已有的东西**：AI Gateway、厂商 key、Worker 的 Secret、已配好的助手、D1 数据库、Vectorize 索引都不行。记忆就存在里面。
+- **手边有 Cloudflare MCP 就先用它**（见第 1 步），没有再装 `cf` 命令行。
 - 部署只用 `npm run deploy`。这个仓库是 wrangler 项目，**别跑 `cf deploy`、`cf dev`、`cf build`、`cf migrate`**。`cf` 只拿来配账号里的东西：AI Gateway、令牌、Worker 的 Secret。
 - 卡住了别换着法子硬试。把报错原文和你的判断告诉用户，问下一步。
 
@@ -34,7 +37,7 @@
 1. **以前装过 Aelios 吗？**
    - 没装过：从第 1 步往下全做。
    - 装过：要 Worker 地址（形如 `https://companion-memory-proxy.<子域>.workers.dev`），跑一下 `curl -s <Worker 地址>/health`，看到 `"ok": true` 就跳过第 2 步（部署）。
-2. **有 Cloudflare 账号吗？** 没有就请用户先去 <https://dash.cloudflare.com/sign-up> 注册，免费的就够。有 GitHub 账号更好，用来 fork，以后更新点一下就行；没有也能装。
+2. **有 Cloudflare 账号吗？** 没有就请用户先去 <https://dash.cloudflare.com/sign-up> 注册，免费的就够。有 GitHub 账号更好：把 Aelios 从 git.dan9.si 搬到用户自己的 GitHub 仓库，Cloudflare 从那里构建，以后在后台点一下就更新；没有也能装。
 3. **模型从哪儿来？** 按回答选路线：
 
    | 用户有什么 | 走哪条 |
@@ -49,12 +52,46 @@
 5. **你的 AI 叫什么名字？用户希望被怎么称呼？** 地址里那一段就用 AI 的名字，转成小写拼音或英文（比如叫阿遥就写 `ayao`），下面的命令里写作 `<名字>`。原名填 `assistantName`、用户的称呼填 `userName`，夜里写日记就这么叫他们。
 6. **有没有以前的记忆、聊天记录要搬过来？** 有的话配完做「导入以前的记忆和聊天记录」。
 
-## 1. 准备工具，登录 Cloudflare 命令行
+## 1. 连上 Cloudflare：有 MCP 先用 MCP
+
+### 有 Cloudflare MCP：优先走这条
+
+你手边有能直接调 Cloudflare API 的工具（Cloudflare 官方的 MCP，一般有 `search` 查接口、`execute` 里用 `cloudflare.request()` 发请求），就用它，别再装 `cf`、别让用户登录命令行。它不读本机的环境变量和 `.env`，不会被旧令牌顶替；请求从 Cloudflare 那边发出，云端沙盒的网络白名单也拦不住。
+
+先确认权限够，两条都只读：
+
+1. `GET /accounts`：拿账号 ID（32 位）。不止一个就问用户用哪个。
+2. `GET /accounts/<账号 ID>/ai-gateway/gateways`：能列出来（空列表也算）就行。
+
+第 2 条报 403 或 Authentication error：是用户连 MCP 时没授 AI Gateway 的权限。请用户断开这个 MCP 重新连，授权页面上把 AI Gateway、Workers（脚本和 Secret）、API 令牌相关的权限都勾上。重连后还是 403，就改走下面的命令行。
+
+**MCP 做不了的两件事：**
+
+- **部署（第 2 步）**：新装的请用户照 README「1. 部署」的第 1、2 条做：在 <https://github.com/new/import> 填 `https://git.dan9.si/Aelios-project/Aelios.git`，把 Aelios 搬到自己的 GitHub 仓库；再到 **Workers & Pages → Create → Import a repository** 选这个仓库，项目名 `companion-memory-proxy`，构建命令 `npm ci`，部署命令 `npm run deploy`。部署命令会自己建库、建索引、建队列。README 那里第 3 条（自己编 `CHATBOX_API_KEY`）不用做，钥匙由你在第 3 步设。这样部署也就连好了仓库，第 9 步不用再做。部署完请用户把 Worker 地址给你，或者你用 `GET /accounts/<账号 ID>/workers/subdomain` 拿到子域，自己拼出地址。
+- **访问用户的 Worker（第 3 步验钥匙、第 6 步配助手、第 7 步试一句）**：这几步是发给 Worker 地址的，不走 Cloudflare API。你能跑 curl 就照常做；连不上的（云端沙盒常见，报错里有 `CONNECT tunnel failed`、proxy 之类）就请用户自己做：打开 `<Worker 地址>/admin`，在「设置」里把上游地址填成账号 ID、照第 6 步的说明加助手，然后在聊天软件里发一句试试。
+
+**其余每一步，把 `cf` 命令换成这些接口**（`<账号 ID>` 下面简写成 `<A>`；请求体拿不准就先用 MCP 的 search 查这个接口）：
+
+| 步骤 | 用这个接口 |
+|---|---|
+| 第 3 步 设钥匙 | `PUT /accounts/<A>/workers/scripts/companion-memory-proxy/secrets`，请求体 `{"name":"CHATBOX_API_KEY","text":"<钥匙>","type":"secret_text"}`。钥匙在 execute 里用 `crypto.getRandomValues` 生成，格式跟第 3 步一样（`sk-aelios-` 开头），存好再返回给你，交给用户 |
+| 第 4 步 看网关 | `GET /accounts/<A>/ai-gateway/gateways/default` |
+| 第 4 步 建网关 | `POST /accounts/<A>/ai-gateway/gateways`，字段跟命令行参数一样，写成下划线：`id`、`authentication`、`cache_invalidate_on_update`、`cache_ttl`、`collect_logs`、`rate_limiting_interval`、`rate_limiting_limit` |
+| 第 4 步 改网关 | `PUT /accounts/<A>/ai-gateway/gateways/default`，同样整份覆盖，把 `GET` 回来的其它字段原样带上 |
+| 第 4 步 确认 key 存了 | `GET /accounts/<A>/ai-gateway/gateways/default/provider_configs`（只看有没有，看不到 key） |
+| 自定义 provider | `POST /accounts/<A>/ai-gateway/custom-providers`，一样要 `enable: true` |
+| 第 5 步 看 Secret | `GET /accounts/<A>/workers/scripts/companion-memory-proxy/secrets` |
+| 第 5 步 查权限组 | `GET /accounts/<A>/tokens/permission_groups`，按名字挑出第 5 步那几个 |
+| 第 5 步 建令牌并存进去 | `POST /accounts/<A>/tokens` 和上面那条 `PUT …/secrets`（名字 `CLOUDFLARE_API_TOKEN`）**写在同一次 execute 里**：令牌值只在代码里过一下，返回值里只写「已存」，别把令牌返回出来 |
+
+建令牌被拒（MCP 授权里常常没有建令牌这项）：别反复试，照第 5 步最后一段让用户在后台手动建。
+
+### 没有 MCP：装 `cf` 命令行
 
 ```bash
 node -v          # 要 22 或更高
 git --version
-gh auth status   # 有 gh 就用它 fork，没有也行
+gh auth status   # 有 gh 就用它建用户自己的仓库，没有也行
 npm install --global cf
 cf auth whoami
 ```
@@ -69,17 +106,33 @@ cf auth login
 
 `whoami` 里有账号 ID（32 位），后面建令牌、配上游都要用。列出不止一个账号时，问用户用哪个，之后每条 `cf`、`wrangler` 命令前面都带上 `CLOUDFLARE_ACCOUNT_ID=<那个 ID>`。账号 ID 不是密钥，但也别写进仓库里的文件。
 
+登录完先试一条只读的：`cf ai-gateway gateways get default`（报「不存在」也算通，第 4 步会建）。
+
+**已经登录了，但一碰 AI Gateway 就 403（Authentication error）**：先别让用户反复重登，多半不是登录的问题。
+
+1. **旧令牌顶替了登录。** `cf` 用它找到的第一份凭证，环境变量 `CLOUDFLARE_API_TOKEN` 排在登录前面，当前目录 `.env` 里的 `CLOUDFLARE_API_TOKEN` 也算。跑 `env | grep CLOUDFLARE`，再看当前目录有没有 `.env`。有的话，那把令牌多半是以前给别的项目建的，没有 AI Gateway 权限：问过用户后在这个终端里 `unset CLOUDFLARE_API_TOKEN`，或者换个没有 `.env` 的目录跑 `cf`。`.env` 是用户的文件，别删、别改。
+2. **账号不对。** 对一下 `cf auth whoami` 的账号是不是用户要装 Aelios 的那个，不是就带上 `CLOUDFLARE_ACCOUNT_ID`。
+3. 上面都没问题，才 `cf auth login --force` 重新授权一次，请用户留意授权页面上有没有 AI Gateway。还不行就停下，把报错原文给用户；有 Cloudflare MCP 的话改走上面那条。
+
+**报 403，但报错里是 `CONNECT tunnel failed`、proxy、egress 之类**：不是 Cloudflare 拒的，是你所在的环境（云端沙盒、公司网络）连不出去，查令牌没用。换成 Cloudflare MCP，或者请用户在自己电脑的终端里跑。
+
 下面的命令默认 Worker 叫 `companion-memory-proxy`。用户改过名就换成他的。
 
 ## 2. 部署（没装过才做）
 
+走 MCP 的，照第 1 步请用户把代码搬到自己的 GitHub 仓库并在后台导入，下面的命令都跳过。
+
+代码在 git.dan9.si（Forgejo），GitHub 上没有可以 fork 的上游。先 clone 下来，再推到用户自己的 GitHub 仓库：
+
 ```bash
-gh repo fork Aelios-project/Aelios --clone --default-branch-only
+git clone https://git.dan9.si/Aelios-project/Aelios.git Aelios
 cd Aelios
+git remote rename origin dan9
+gh repo create <仓库名> --private --source=. --remote=origin --push   # 仓库名问用户
 npm ci
 ```
 
-没有 gh：请用户打开 <https://github.com/Aelios-project/Aelios> 点右上角 **Fork**，把 fork 的地址告诉你，你再 `git clone` 那个地址、`npm ci`。用户没有 GitHub 账号就直接 `git clone https://github.com/Aelios-project/Aelios`，只是以后更新要手动拉。
+没有 gh：请用户在 <https://github.com/new/import> 填 `https://git.dan9.si/Aelios-project/Aelios.git` 导入，或者先建一个空仓库把地址告诉你，你再 `git remote add origin <地址>`、`git push -u origin main`。用户没有 GitHub 账号就只 clone 不推，只是以后更新要手动 `git pull dan9 main` 再 `npm run deploy`。
 
 部署用 wrangler，它的登录跟 `cf` 是分开的，要用户再点一次允许：
 
@@ -264,7 +317,7 @@ curl -sS <Worker 地址>/<名字>/v1/chat/completions \
 有回复就通了。常见报错：
 
 - 提到 **Unified billing**：Cloudflare 没找到用户存的 key，在用它自己的计费。多半是 key 存错了厂商、别名不是 `default`，或者模型名前缀和厂商对不上。
-- **401、403**：令牌权限不够，或者网关认证没开。回第 4、5 步看。
+- **401、403**：令牌权限不够，或者网关认证没开。回第 4、5 步看。报错里是 `CONNECT tunnel failed`、proxy 之类的，是你的环境连不上 Worker，见第 1 步最后一段。
 - **Unknown gateway provider**：前缀写错了。自定义 provider 要写 `custom-<slug>/`，并且建的时候带了 `--enable true`。
 - **404**：多半是自定义 provider 的 `base_url` 多写了 `/v1`（AI Gateway 会自己接），或者少了那家地址里的一段路径。
 - **Upstream not configured**：第 6 步的 `upstream` 没填上。
@@ -305,13 +358,21 @@ API Key：<钥匙>
 
 ## 9. 以后点一下就更新（新装推荐）
 
-第 2 步是从这台机器部署的。让 Cloudflare 改从用户的 fork 构建，以后在 GitHub 上点 **Sync fork** 就自动更新。这一步只能用户在后台点：
+第 2 步是从这台机器部署的。让 Cloudflare 改从用户自己的 GitHub 仓库构建，以后在 `/admin` 点「更新」就会拉 git.dan9.si 的新代码、推到这个仓库并自动部署。这一步只能用户在后台点：
 
 1. **Workers & Pages** → `companion-memory-proxy` → **Settings → Build** → **Connect**。
-2. 选 GitHub 上的 fork。第一次会让装 Cloudflare 的 GitHub App，照提示装。
+2. 选第 2 步推上去的那个仓库。第一次会让装 Cloudflare 的 GitHub App，照提示装。
 3. 构建命令 `npm ci`，部署命令 `npm run deploy`，保存。
 
-连好以后，有 gh 的话可以替用户同步：`gh repo sync <用户的 fork>`。不连也能用，只是以后更新要 `git pull` 再 `npm run deploy`。
+连好以后，后台第一次更新时会让用户「连接 GitHub」，照 README「在后台一键更新」做就行，更新 App 要有 **Actions: Read and write**。也可以手动更新，在仓库目录里：
+
+```bash
+git remote add dan9 https://git.dan9.si/Aelios-project/Aelios.git   # 已经有 dan9 就跳过
+git pull --no-rebase dan9 main
+git push
+```
+
+不连 Cloudflare 构建也能用，只是以后更新要 pull 完再 `npm run deploy`。
 
 ## 导入以前的记忆和聊天记录
 
@@ -361,7 +422,7 @@ curl -s "<Worker 地址>/v1/import/info?namespace=default" -H "Authorization: Be
 
 ### 聊天记录
 
-聊天记录会一天天交给夜里整理记忆的那个模型（`DREAM_MODEL`）读，抽出候选记忆。要花 Workers AI 的用量，量大时先导两三天的看看效果，再全导。
+导入聊天时可以提取候选记忆，也可以仅归档原文。提取候选会调用 `DREAM_MODEL`；仅归档只做文字索引，供 MCP `search_chat` 查原话和前后文。
 
 **最省事：让用户在网页上导。** `<Worker 地址>/admin` → **导入导出** → **导入聊天记录**，选文件就行，页面会拆、会切段、显示进度，关了下次选同一个文件接着做。它认：
 
@@ -382,7 +443,7 @@ curl -s "<Worker 地址>/v1/import/info?namespace=default" -H "Authorization: Be
      "total_chunks": 42, "total_messages": 2300, "first_date": "2025-06-01", "last_date": "2025-12-31" }
    ```
 
-   返回里的 `data.batch.id` 是这批的 ID，`data.done_keys` 是已经做完的段，跳过它们。
+   仅归档时在这个请求的 JSON 里加 `"mode": "archive"`。返回里的 `data.batch.id` 是这批的 ID，`data.done_keys` 是已经做完的段，跳过它们。
 2. 按天切段，一段一段发。一段默认最多 60 条、3 万字，硬上限 80 条、4 万字；一天太多就切成几段：
 
    ```json
@@ -392,8 +453,8 @@ curl -s "<Worker 地址>/v1/import/info?namespace=default" -H "Authorization: Be
        "messages": [ { "seq": 0, "role": "user", "content": "……", "time": "2025-12-15T23:01:00+08:00", "speaker": "<说话人>" } ] } }
    ```
 
-   `key` 每段不同、不超过 64 个字符；`seq` 在一段里不重复。一段一段串着发，别并发。
-3. 做完告诉用户去 `/admin` → **待审** → **导入的** 里挑。
+   `key` 每段不同、不超过 64 个字符。`seq` 按文件顺序递增；归档多段会话时，每条加上稳定的 `conversation` 字符串，`around` 才能在同一段会话里找前后文。归档允许单条独占一段，最多 15 万字符。按段发送。
+3. 提取记忆后在 `/admin` → **待审** → **导入的** 里挑。归档后用 MCP 的 `search_chat` 即可搜索。
 
 ## 附：其它
 

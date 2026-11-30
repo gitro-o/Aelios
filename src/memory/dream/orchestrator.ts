@@ -1,6 +1,6 @@
 import { listMessagesByNamespaceInRange } from "../../db/messages";
 import { readCursor, writeCursor } from "../../db/retention";
-import type { Env, MemoryApiRecord } from "../../types";
+import type { Env, MemoryApiRecord, MessageRecord } from "../../types";
 import { newId } from "../../utils/ids";
 import { nowIso } from "../../utils/time";
 import { readString } from "../../utils/parse";
@@ -39,6 +39,9 @@ import {
 } from "./helpers";
 import { buildDreamRoutingPlan, runJudgePhase } from "./judgePhase";
 import { runLifecyclePhase } from "./lifecyclePhase";
+import { claimNightlyExtraction, hasLiveCoverage, listNightlyInboxBacklog, markNightlyExtracted, refreshNightlyClaim, releaseNightlyExtraction } from "../rolling/nightly";
+import { recoverRollingCommit } from "../rolling/runner";
+import { scheduleRollingWindow } from "../rolling/inbox";
 
 // Re-export date/env surface so external importers of dailyDigest keep working.
 export {
@@ -64,28 +67,28 @@ export { countRawMessagesForDateLabel, readDreamCursorValue };
 export async function runDreamBackfill(
   env: Env,
   namespace: string,
-  options: { maxDates?: number; lookback?: number } = {}
+  options: { maxDates?: number; lookback?: number; anchorDateLabel?: string; deadlineAt?: number } = {}
 ): Promise<Array<{ dateLabel: string; result: DailyDigestRunResult }>> {
   const maxDates = options.maxDates ?? 2;
   const lookback = options.lookback ?? 3;
   const timeZone = readDreamTimeZone(env);
-  const anchorDateLabel = getTargetDigestDateLabel(timeZone);
+  const anchorDateLabel = options.anchorDateLabel ?? getTargetDigestDateLabel(timeZone);
   const candidateLabels = getDateLabelsLookback(anchorDateLabel, lookback + 1, timeZone).slice(1);
   const results: Array<{ dateLabel: string; result: DailyDigestRunResult }> = [];
   let backfilled = 0;
 
   for (const dateLabel of candidateLabels) {
-    if (backfilled >= maxDates) break;
+    if (backfilled >= maxDates || (options.deadlineAt !== undefined && Date.now() + 30_000 >= options.deadlineAt)) break;
 
     const { startIso, endIso } = getDateRangeForLabel(dateLabel, timeZone);
     const cursor = await readDreamCursorValue(env.DB, { namespace, dateLabel });
     const cursorState = readDailyCursor(cursor, startIso, endIso);
-    if (cursorState.done) continue;
+    if (cursorState.done && !(await listNightlyInboxBacklog(env.DB, namespace, startIso, endIso, 1)).length) continue;
 
     const rawCount = await countRawMessagesForDateLabel(env.DB, { namespace, dateLabel, timeZone });
     if (rawCount === 0) continue;
 
-    const result = await runDailyMemoryDigest(env, namespace, { dateLabel, trigger: "cron" });
+    const result = await runDailyMemoryDigest(env, namespace, { dateLabel, trigger: "cron", deadlineAt: options.deadlineAt });
     results.push({ dateLabel, result });
     if (result.ran) backfilled += 1;
   }
@@ -133,17 +136,8 @@ async function performDailyMemoryDigest(
   const legacyCursorName = `daily_digest:${namespace}:${dateLabel}`;
   const cursor = (await readCursor(env.DB, cursorName)) ?? (await readCursor(env.DB, legacyCursorName));
   const cursorState = options.force ? { done: false, after: null, afterId: null } : readDailyCursor(cursor, startIso, endIso);
-  if (cursorState.done) {
-    await safeFinishDreamRun(env.DB, {
-      id: dreamRunId,
-      status: "skipped",
-      reason: "already_done"
-    });
-    return { ran: false, mode: "dream", date: dateLabel, reason: "already_done", startIso, endIso, cursor };
-  }
-
   const maxMessages = readDreamMaxMessages(env);
-  const fetchedMessages = await listMessagesByNamespaceInRange(env.DB, {
+  const chronologicalBatch = cursorState.done ? [] : await listMessagesByNamespaceInRange(env.DB, {
     namespace,
     startCreatedAt: startIso,
     endCreatedAt: endIso,
@@ -151,18 +145,55 @@ async function performDailyMemoryDigest(
     afterId: cursorState.afterId,
     limit: maxMessages
   });
+  // A post-migration message can arrive behind an already advanced date cursor.
+  const lateBatch = chronologicalBatch.length === 0;
+  const fetchedMessages = lateBatch
+    ? await listNightlyInboxBacklog(env.DB, namespace, startIso, endIso, maxMessages)
+    : chronologicalBatch;
   if (fetchedMessages.length === 0) {
-    if (!dryRun) {
+    if (!dryRun && !cursorState.done) {
       await writeCursor(env.DB, cursorName, `done:${cursorState.after ?? startIso}`);
     }
     await safeFinishDreamRun(env.DB, {
       id: dreamRunId,
       status: "skipped",
-      reason: "no_messages"
+      reason: cursorState.done ? "already_done" : "no_messages"
     });
-    return { ran: false, mode: "dream", date: dateLabel, reason: "no_messages", startIso, endIso, cursor };
+    return { ran: false, mode: "dream", date: dateLabel, reason: cursorState.done ? "already_done" : "no_messages", startIso, endIso, cursor };
   }
+  let claim = dryRun ? null : await claimNightlyExtraction(env, namespace, fetchedMessages, run, options.force === true);
+  if (claim?.blocked && await recoverRollingCommit(env, namespace, fetchedMessages)) {
+    claim = await claimNightlyExtraction(env, namespace, fetchedMessages, run, options.force === true);
+  }
+  if (claim?.blocked) {
+    await safeFinishDreamRun(env.DB, { id: dreamRunId, status: "skipped", reason: "inbox_claimed" });
+    return { ran: false, mode: "dream", date: dateLabel, reason: "inbox_claimed", startIso, endIso, cursor };
+  }
+  try {
+    return await processDailyDigestBatch(env, namespace, run, {
+      dryRun, startIso, endIso, cursor, cursorName, fetchedMessages, maxMessages, claim, lateBatch, deadlineAt: options.deadlineAt
+    });
+  } finally {
+    await releaseNightlyExtraction(env.DB, namespace, claim);
+    if (claim?.leasedIds.length) await scheduleRollingWindow(env, namespace).catch(() =>
+      console.warn("dream: rolling window could not be scheduled after nightly extraction", { namespace })
+    );
+  }
+}
 
+async function processDailyDigestBatch(
+  env: Env,
+  namespace: string,
+  run: { dreamRunId: string | null; dateLabel: string },
+  input: {
+    dryRun: boolean; startIso: string; endIso: string; cursor: string | null; cursorName: string;
+    fetchedMessages: MessageRecord[]; maxMessages: number; lateBatch: boolean;
+    claim: Awaited<ReturnType<typeof claimNightlyExtraction>> | null;
+    deadlineAt?: number;
+  }
+): Promise<DailyDigestRunResult> {
+  const { dreamRunId, dateLabel } = run;
+  const { dryRun, startIso, endIso, cursor, cursorName, fetchedMessages, maxMessages, claim, lateBatch } = input;
   const memoryContextLimit = readDreamMemoryContextLimit(env);
   const strategy = readDreamStrategy(env);
   const v2Enabled = isV2Enabled(env);
@@ -195,7 +226,9 @@ async function performDailyMemoryDigest(
     endIso,
     messages: fetchedMessages,
     existingMemories,
-    hasMore: fetchedHasMore
+    hasMore: fetchedHasMore,
+    extractMessageIds: claim?.messageIds,
+    deadlineAt: input.deadlineAt
   });
   const { messages, hasMore, modelResult, extractedMemories } = extractPhase;
   const digest = modelResult.digest;
@@ -326,15 +359,21 @@ async function performDailyMemoryDigest(
   }
 
   // --- lifecycle phase (supersede / archive / upsert / candidates + daily log) ---
-  const v2Result = await runLifecyclePhase(env, {
+  const extractedAny = !claim || messageIds.some(id => claim.messageIds.has(id));
+  const v2Result = extractedAny ? await runLifecyclePhase(env, {
     namespace,
     strategy,
     dateLabel,
     messages,
     digest,
     messageIds,
-    extracted: extractedMemories
-  });
+    extracted: extractedMemories,
+    contextMemoryIds: existingMemories.filter(m => m.namespace === namespace).map(m => m.id),
+    guard: await refreshNightlyClaim(env.DB, namespace, claim, messageIds),
+    writeDailyDraft: !lateBatch && (strategy === "review" || !await hasLiveCoverage(env.DB, namespace, startIso, endIso))
+  }) : { added: 0, updated: 0, deleted: 0, queuedCandidates: 0, errors: [] };
+  await markNightlyExtracted(env.DB, namespace, claim, messageIds);
+  const pending = hasMore || (await listNightlyInboxBacklog(env.DB, namespace, startIso, endIso, 1)).length > 0;
 
   // --- LMC-5 phases (after existing tidy; each isolated so failures don't scrap the night) ---
   let relationBuild: RelationBuildStats | undefined;
@@ -426,11 +465,15 @@ async function performDailyMemoryDigest(
     });
   }
 
-  await writeCursor(env.DB, cursorName, formatDreamCursor({
-    done: !hasMore,
-    createdAt: lastMessage.created_at,
-    id: lastMessage.id
-  }));
+  if (lateBatch) {
+    if (!pending && !cursor?.startsWith("done:")) await writeCursor(env.DB, cursorName, `done:${cursor ?? startIso}`);
+  } else {
+    await writeCursor(env.DB, cursorName, formatDreamCursor({
+      done: !pending,
+      createdAt: lastMessage.created_at,
+      id: lastMessage.id
+    }));
+  }
 
   // LMC-5 phase report is additive audit data — never stuff into dream_runs.error
   // (legacy shape is JSON array of apply errors, or null). Persist via memory_events.
@@ -498,7 +541,7 @@ async function performDailyMemoryDigest(
       queuedCandidates: v2Result.queuedCandidates,
       cleanedEmptyMemories,
       cursorAdvanced: true,
-      hasMore,
+      hasMore: pending,
       errors: v2Result.errors,
       relation_build: relationBuild,
       z_audit: zAudit,

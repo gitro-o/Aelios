@@ -1,3 +1,5 @@
+import { listMemoryRevisions } from "../../db/v2/revisions";
+import { parseStringArray } from "../../utils/parse";
 // Aelios 记忆库 v2 召回管线 (母帖 #11 第 2/3 步)
 // boot: 冷启动包 (L1 摘要 + 昨天日志 + top pinned 珍贵)，输出稳定、确定性排序。
 // recall: 每轮动态召回 (黑话词面 → memories 向量+词面 RRF → world_fact → 长尾兜底)，闸三降权。
@@ -19,14 +21,18 @@ import {
   listRecentWeeklyLogs,
   getWeeklyLog,
   fetchLongtailByIds,
-  matchGlossary,
-  markMemoriesInjected
+  matchGlossary
 } from "../../db/v2";
 import { getIsoWeekLabelForDateLabel } from "../weeklyRollup";
 import { searchMemoriesWithProvenance } from "../search";
 import type { MemoryApiRecordWithProvenance } from "../search";
 import { filterAndCompressMemories } from "../filter";
 import { createEmbedding } from "../embedding";
+import { getMessagesByIds } from "../../db/messages";
+import { searchQuotes } from "../quotes";
+import { annotateCurrentState, type CurrentState } from "../currentState/projection";
+import { EMPTY_RECALL_INTENT, readRecallIntent } from "../recallIntent";
+import type { MemoryProvenance } from "../provenance";
 import { shapeRecallQuery } from "../queryShape";
 import { expandRecallByRelations, isRelationExpansionEnabled } from "../relations";
 import { fetchTriggeredRecords, isTriggerRecallEnabled, recallByTriggers } from "../triggers";
@@ -40,6 +46,7 @@ import {
   fatigueAlpha,
   fatigueForRecallCount
 } from "../rotation";
+import { applyValidity, applyValidityToNeighbors, asksAboutPast, type HitValidity, isRecallValidityEnabled, parseAsOfRange } from "../validity";
 
 // --- 开关 ---
 
@@ -268,10 +275,10 @@ export async function buildBootPackage(
     cache_prefix_end: true
   };
 
-  bootPackageCache.set(input.namespace, {
-    expiresAt: Date.now() + BOOT_CACHE_TTL_MS,
-    value: pkg
-  });
+  // A forget can run on another isolate. Cache only packages without revocable material.
+  if (!dailyLog && !weekly && !monthly && !spontaneous.length) {
+    bootPackageCache.set(input.namespace, { expiresAt: Date.now() + BOOT_CACHE_TTL_MS, value: pkg });
+  }
   return pkg;
 }
 
@@ -325,17 +332,22 @@ export interface RecallInput {
   // 同时构建 boot 和 recall 的调用方 (chatCompletions) 应当传 boot 那条 weekly 的 label；
   // 只调 recall 的调用方 (hook 走 /v1/memory/recall) 不传，否则会白丢最有用的那块。
   exclude_weeks?: string[];
-  // When set (chat hot path), injection accounting is scheduled off the response path.
-  waitUntil?: (promise: Promise<unknown>) => void;
-  // Gateway applies the unified surface budget first, then marks only those ids.
+  /** Legacy option. Recall lookups are read-only. */
   skip_inject_mark?: boolean;
   // False = nomination pool for a later reranker. Default true for explicit search.
   grounded?: boolean;
   // Week diaries are impressions, not evidence. Only attach when the question is temporal.
   attach_week_blocks?: boolean;
+  // The name the user calls this assistant (gateway knows it). Omitted: looked up only when needed.
+  assistant_name?: string | null;  // "Now" for event-validity time (ISO). Defaults to the clock; the eval pins it.
+  now?: string;
 }
 
 export interface RecallHit {
+  current_state?: CurrentState;
+  revision_of?: string;
+  provenance?: Omit<MemoryProvenance, "inputs" | "context_refs" | "candidate_id">;
+  version_status?: string | null;
   id: string;
   content: string;
   type: string;
@@ -363,6 +375,8 @@ export interface RecallHit {
   // LMC-5 Y 轴 (additive, only when RELATION_EXPANSION on and hit came via edge)
   relation?: RelationExpansionMeta;
   contradicted_by?: string[];
+  // Event-validity window, only when one is known (an end date, or a supersede chain) or the fact is upcoming.
+  validity?: HitValidity;
 }
 
 // #35: 命中记忆所在那一周的 weekly_log 整块。跟 hits 平行，不参与 min_score 过滤，
@@ -378,6 +392,7 @@ export interface RecallWeekBlock {
 }
 
 export interface RecallResult {
+  evidence?: { status: "available" | "partial" | "unavailable"; messages: Array<{id:string; role:string; created_at:string; text:string}> };
   hits: RecallHit[];
   glossary_hits: Array<{ term: string; definition: string }>;
   week_blocks: RecallWeekBlock[];
@@ -412,6 +427,14 @@ export async function runRecall(env: Env, input: RecallInput): Promise<RecallRes
   }
   const minScore = readRecallMinScore(env, input.min_score);
 
+  // Explicit searches only; automatic grounded=false recall keeps its ranking.
+  const { evolution, writes, userDecision, exact } = input.grounded !== false
+    ? readRecallIntent(env, query) : EMPTY_RECALL_INTENT;
+  const parsedNow = input.now ? Date.parse(input.now) : Number.NaN;
+  const nowMs = Number.isNaN(parsedNow) ? Date.now() : parsedNow;
+  const asOf = parseAsOfRange(query, nowMs);
+  const pastQuery = asksAboutPast(query);
+  const history = input.include_history ?? (evolution || pastQuery || Boolean(asOf && asOf.lo < nowMs));
   const shaped = shapeRecallQuery({ query, recent: input.recent });
   const glossaryQuery = shaped.thin
     ? [query, ...(input.recent ?? [])].filter(Boolean).join("\n")
@@ -427,97 +450,170 @@ export async function runRecall(env: Env, input: RecallInput): Promise<RecallRes
   // 2. memories 混合召回 (向量 + 词面 RRF，L4 + L6 world_fact，active only)
   //    闸一: 不查 precious。precious 归 boot 固定供给, 不进每轮 query 召回池。
   const k = Math.min(Math.max(Math.floor(input.k ?? 8), 1), 100);
-  const searchResult = await searchMemoriesWithProvenance(env, {
-    namespace: input.namespace,
-    query: shaped.embeddingQuery,
-    lexicalTokens: shaped.lexicalTokens,
-    types: input.types,
-    topK: k,
-    includeHistory: input.include_history === true,
-    waitUntil: input.waitUntil,
-    grounded: input.grounded !== false,
-    skipRecallMark: input.skip_inject_mark === true || input.grounded === false
-  });
-  // 复制一份：下面触发器通道会往池子里 push，不要改到 searchResult 自己的数组。
-  const rawMemories: MemoryApiRecordWithProvenance[] = [...searchResult.records];
+  // 2~3 收一个候选池并打分。平时池子就是 k 条；有效时间动了排序时 (3.5) 放宽再来一趟。
+  const gather = async (poolK: number) => {
+    const searchResult = await searchMemoriesWithProvenance(env, {
+      namespace: input.namespace,
+      query: shaped.embeddingQuery,
+      lexicalTokens: shaped.lexicalTokens,
+      types: input.types,
+      topK: poolK,
+      includeHistory: history === true,
+      now: nowMs,
+      grounded: input.grounded !== false
+    });
+    // 复制一份：下面触发器通道会往池子里 push，不要改到 searchResult 自己的数组。
+    const rawMemories: MemoryApiRecordWithProvenance[] = [...searchResult.records];
 
-  // 2.25 触发器通道 (入口扩展，默认 off)。
-  // 与 4.5 的 relation 扩展分工：那边从已召回的种子往外走，是出口扩展，种子为空时
-  // 它什么也做不了；这边把本来进不了候选池的记忆送进来——问题和记忆语义相关但几乎
-  // 不共享词汇的那一类，主检索第一跳就空了，触发器是唯一还能把它捞回来的路。
-  //
-  // 只 union，不改已有命中的分和各自通道内顺序；两个通道交替，避免触发器追加在尾部被候选预算截掉。
-  // 新进来的记忆和别的候选一样，要过 2.5 的 reranker 和闸四才算数——负责"让它有机会被看见"，不负责"让它赢"。
-  if (isTriggerRecallEnabled(env)) {
-    try {
-      const outcome = await recallByTriggers(env, {
-        namespace: input.namespace,
-        query: shaped.embeddingQuery
-      });
-      if (outcome.triggered) {
-        const extra = await fetchTriggeredRecords(env, {
+    // 2.25 触发器通道 (入口扩展，默认 off)。
+    // 与 4.5 的 relation 扩展分工：那边从已召回的种子往外走，是出口扩展，种子为空时
+    // 它什么也做不了；这边把本来进不了候选池的记忆送进来——问题和记忆语义相关但几乎
+    // 不共享词汇的那一类，主检索第一跳就空了，触发器是唯一还能把它捞回来的路。
+    //
+    // 只 union，不改已有命中的分和各自通道内顺序；两个通道交替，避免触发器追加在尾部被候选预算截掉。
+    // 新进来的记忆和别的候选一样，要过 2.5 的 reranker 和闸四才算数——负责"让它有机会被看见"，不负责"让它赢"。
+    if (isTriggerRecallEnabled(env)) {
+      try {
+        const outcome = await recallByTriggers(env, {
           namespace: input.namespace,
-          outcome,
-          existingIds: new Set(rawMemories.map((m) => m.id)),
-          includeHistory: input.include_history === true
+          query: shaped.embeddingQuery
         });
-        extra.forEach((memory, index) => {
-          rawMemories.splice(Math.min(rawMemories.length, index * 2 + 1), 0, memory);
-        });
+        if (outcome.triggered) {
+          const extra = await fetchTriggeredRecords(env, {
+            namespace: input.namespace,
+            outcome,
+            existingIds: new Set(rawMemories.map((m) => m.id)),
+            includeHistory: history === true,
+            now: nowMs
+          });
+          extra.forEach((memory, index) => {
+            rawMemories.splice(Math.min(rawMemories.length, index * 2 + 1), 0, memory);
+          });
+        }
+      } catch (error) {
+        console.error("trigger recall failed; using seed pool", error);
       }
+    }
+    // 严格模式下 (RECALL_REQUIRE_D1_BACKING=true) 已经在 search 层丢弃的孤儿向量命中数见返回值 unbackedDropped。
+
+    // 2.5. Rank with the reranker, but do not apply the auto-injection
+    // 2-item budget here. MCP / REST active recall needs the full k;
+    // the gateway surface trims after this.
+    const memories = (await filterAndCompressMemories(env, {
+      query,
+      memories: rawMemories,
+      maxOutput: poolK
+    })) as MemoryApiRecordWithProvenance[];
+
+    // 3. 闸三: last_injected_at 近期注入过的降权 (不动 importance)。
+    //    #37: score 是排序分 (原始分 × 降权 × 疲劳 × 亲笔加成)；raw_score 是原始相关性分，闸四地板判它。
+    //    外加过曝疲劳 (本地补丁 4520d3c): recall_count 高的常客再乘一道 log 缓坡折扣, pinned 豁免降权和疲劳。
+    const windowMs = injectDecayWindowMs(env);
+    const factor = injectDecayFactor(env);
+    const boost = authoredBoost(env);
+    const alpha = fatigueAlpha(env);
+    const decayedIds: string[] = [];
+    // #35: 记下每条命中的事实时间，末尾按周取块用。valid_as_of 是事实生效时间，
+    // 比入库时间准；没有才退回 created_at。
+    const timeByMemoryId = new Map<string, string>();
+    const scored: RecallHit[] = memories.map((m) => {
+      const decay = m.pinned ? 1 : decayForLastInjected(m.last_injected_at ?? null, windowMs, factor);
+      const fatigue = m.pinned ? 1 : fatigueForRecallCount(m.recall_count, alpha);
+      if (decay < 1) decayedIds.push(m.id);
+      const factTime = m.valid_as_of ?? m.created_at;
+      if (factTime) timeByMemoryId.set(m.id, factTime);
+      const rawScore = m.score ?? 0;
+      const authored = m.authored_by ?? null;
+      const origin = m.provenance;
+      const namedWrite = writes && origin?.creation_mode === "agent_explicit" && origin.claimed_author && query.toLowerCase().includes(origin.claimed_author.toLowerCase());
+      const decisionWeight = userDecision && origin?.attributed_actor === "user" &&
+        origin.evidence_relation !== "interpretation" ? 1.3 : namedWrite ? 1.15 : 1;
+      return {
+        ...((userDecision || writes || exact || history) && origin ? { provenance: { creation_mode: origin.creation_mode, attributed_actor: origin.attributed_actor,
+          recording_actor: origin.recording_actor, claimed_author: origin.claimed_author, evidence_relation: origin.evidence_relation, completeness: origin.completeness } } : {}),
+        ...(history ? {version_status: m.version_status} : {}),
+        id: m.id,
+        content: m.content,
+        type: m.type,
+        score: rawScore * decay * fatigue * (authored ? boost : 1) * decisionWeight,
+        raw_score: rawScore,
+        source_layer: "memory" as const,
+        source: m.source ?? null,
+        backed: m.backed,
+        kind: "memory" as const,
+        authored_by: authored,
+        response_tendency: m.response_tendency ?? null,
+        recorded_date: (evolution ? m.updated_at : m.created_at) ?? null,
+        event_date: m.valid_as_of ?? null,
+        fact_key: m.fact_key ?? null,
+        source_message_ids: m.source_message_ids
+      };
+    });
+    return {
+      memories,
+      scored,
+      decayedIds,
+      timeByMemoryId,
+      unbackedDropped: searchResult.unbacked_dropped,
+      truncated: searchResult.records.length >= poolK
+    };
+  };
+  let pass = await gather(k);
+
+  // 3.5 有效时间：偏向现在成立的事实；问题带了时间就偏向那时成立的；
+  //     问历史或新版本还没生效时，把替换链上的旧版本接回来。窗口未知的记忆分数不动。
+  const pastIntent = pastQuery || history === true;
+  const validityOn = isRecallValidityEnabled(env);
+  const validate = (current: typeof pass) =>
+    applyValidity(env, {
+      namespace: input.namespace,
+      hits: current.scored,
+      records: new Map(current.memories.map((m) => [m.id, m])),
+      query,
+      now: nowMs,
+      history: history === true,
+      pastIntent,
+      types: input.types,
+      toHit: (record, base, score): RecallHit => ({
+        version_status: "superseded",
+        id: record.id,
+        content: record.content,
+        type: record.type,
+        score,
+        raw_score: base.raw_score,
+        source_layer: "memory",
+        source: record.source ?? null,
+        backed: true,
+        kind: "memory",
+        authored_by: record.authored_by ?? null,
+        response_tendency: record.response_tendency ?? null,
+        recorded_date: record.created_at ?? null,
+        event_date: record.valid_as_of ?? null,
+        fact_key: record.fact_key ?? null,
+        source_message_ids: record.source_message_ids
+      })
+    });
+  let validated: RecallHit[] = pass.scored;
+  if (validityOn && pass.scored.length > 0) {
+    try {
+      let outcome = await validate(pass);
+      // 先调分再截 k：第一趟池子只有 k 条，降了分的旧事实还占着位置，现在成立的那条可能根本没进池子。
+      // 有效时间动过排序、池子又是被 k 截满的，就放宽池子重排一次；没动过的召回不多花一次检索。
+      const widePoolK = Math.min(Math.max(k * 3, k + 5), 100);
+      if (outcome.adjusted && pass.truncated && widePoolK > k) {
+        const wider = await gather(widePoolK);
+        if (wider.scored.length > 0) {
+          pass = wider;
+          outcome = await validate(pass);
+        }
+      }
+      validated = outcome.hits;
     } catch (error) {
-      console.error("trigger recall failed; using seed pool", error);
+      console.error("v2 validity ranking failed; using unadjusted hits", error);
+      validated = pass.scored;
     }
   }
-  // 严格模式下 (RECALL_REQUIRE_D1_BACKING=true) 已经在 search 层丢弃的孤儿向量命中数。
-  const unbackedDropped = searchResult.unbacked_dropped;
-
-  // 2.5. Rank with the reranker, but do not apply the auto-injection
-  // 2-item budget here. MCP / REST active recall needs the full k;
-  // the gateway surface trims after this.
-  const memories = (await filterAndCompressMemories(env, {
-    query,
-    memories: rawMemories,
-    maxOutput: k
-  })) as MemoryApiRecordWithProvenance[];
-
-  // 3. 闸三: last_injected_at 近期注入过的降权 (不动 importance)。
-  //    #37: score 是排序分 (原始分 × 降权 × 疲劳 × 亲笔加成)；raw_score 是原始相关性分，闸四地板判它。
-  //    外加过曝疲劳: recall_count 高的常客再乘一道 log 缓坡折扣, pinned 豁免。
-  const windowMs = injectDecayWindowMs(env);
-  const factor = injectDecayFactor(env);
-  const boost = authoredBoost(env);
-  const alpha = fatigueAlpha(env);
-  const decayedIds: string[] = [];
-  // #35: 记下每条命中的事实时间，末尾按周取块用。valid_as_of 是事实生效时间，
-  // 比入库时间准；没有才退回 created_at。
-  const timeByMemoryId = new Map<string, string>();
-  const scored: RecallHit[] = memories.map((m) => {
-    const decay = m.pinned ? 1 : decayForLastInjected(m.last_injected_at ?? null, windowMs, factor);
-    const fatigue = m.pinned ? 1 : fatigueForRecallCount(m.recall_count, alpha);
-    if (decay < 1) decayedIds.push(m.id);
-    const factTime = m.valid_as_of ?? m.created_at;
-    if (factTime) timeByMemoryId.set(m.id, factTime);
-    const rawScore = m.score ?? 0;
-    const authored = m.authored_by ?? null;
-    return {
-      id: m.id,
-      content: m.content,
-      type: m.type,
-      score: rawScore * decay * fatigue * (authored ? boost : 1),
-      raw_score: rawScore,
-      source_layer: "memory" as const,
-      source: m.source ?? null,
-      backed: m.backed,
-      kind: "memory" as const,
-      authored_by: authored,
-      response_tendency: m.response_tendency ?? null,
-      recorded_date: m.created_at ?? null,
-      event_date: m.valid_as_of ?? null,
-      fact_key: m.fact_key ?? null,
-      source_message_ids: m.source_message_ids
-    };
-  });
+  const { decayedIds, timeByMemoryId, unbackedDropped } = pass;
 
   // 4. 闸二: 注入前与核心层去重。
   //    调用方传 core_fingerprint (boot 包的 precious 文本指纹)；
@@ -526,11 +622,11 @@ export async function runRecall(env: Env, input: RecallInput): Promise<RecallRes
   //    buildCoreFingerprint always returns an object — always filter when we have hits.
   //    Skip the DB fingerprint fallback when scored is empty (nothing to dedupe).
   const dedupedIds: string[] = [];
-  let afterDedup = scored;
-  if (scored.length > 0) {
+  let afterDedup = validated;
+  if (validated.length > 0) {
     const core =
       input.core_fingerprint ?? (await buildCoreFingerprintFromDb(env, input.namespace));
-    afterDedup = scored.filter((h) => {
+    afterDedup = validated.filter((h) => {
       if (isDuplicateWithCore(h.content, core)) {
         dedupedIds.push(h.id);
         return false;
@@ -548,7 +644,13 @@ export async function runRecall(env: Env, input: RecallInput): Promise<RecallRes
       afterRelation = (await expandRecallByRelations(env, {
         namespace: input.namespace,
         seedHits: afterDedup,
-        topK: k
+        topK: k,
+        types: input.types,
+        now: nowMs,
+        includeHistory: history,
+        scoreNeighbors: validityOn
+          ? (neighbors) => applyValidityToNeighbors(env, { namespace: input.namespace, hits: neighbors, query, now: nowMs, pastIntent })
+          : undefined
       })) as RecallHit[];
     } catch (error) {
       console.error("v2 relation expansion failed; using seed hits", error);
@@ -570,7 +672,7 @@ export async function runRecall(env: Env, input: RecallInput): Promise<RecallRes
   const beforeFloor = [...afterRelation, ...longtailHits]
     .sort((a, b) => b.score - a.score);
   const flooredIds: string[] = [];
-  const allHits = beforeFloor
+  const rankedHits = beforeFloor
     .filter((hit) => {
       // Nomination pools stay wide for the later reranker. Explicit search
       // still drops scores that only cleared the padded lexical floor.
@@ -580,23 +682,7 @@ export async function runRecall(env: Env, input: RecallInput): Promise<RecallRes
       return false;
     })
     .slice(0, k);
-
-  // 6. 记 last_injected_at (闸三记账)。
-  //    只记实际注入的 (通过闸二没有被剔除的); 珍贵的归 boot 不在这里记。
-  const memoryIdsToMark = allHits
-    .filter((h) => h.source_layer === "memory")
-    .map((h) => h.id);
-  if (memoryIdsToMark.length > 0 && !input.skip_inject_mark) {
-    const markPromise = markMemoriesInjected(env.DB, {
-      namespace: input.namespace,
-      ids: memoryIdsToMark
-    });
-    if (input.waitUntil) {
-      input.waitUntil(markPromise);
-    } else {
-      await markPromise;
-    }
-  }
+  const allHits = await annotateCurrentState(env, input.namespace, rankedHits, query, history === true, k, input.assistant_name);
 
   // 7. #35 周块附带。失败不影响召回主体，吞掉记日志。
   let weekBlocks: RecallWeekBlock[] = [];
@@ -615,7 +701,41 @@ export async function runRecall(env: Env, input: RecallInput): Promise<RecallRes
     }
   }
 
+  if (evolution && history) {
+    // In-place corrections keep the old text in the revision table. Expand only the best
+    // memory, keeping that current hit and the existing k budget.
+    const lead = allHits.find(hit => hit.source_layer === "memory" && hit.version_status !== "superseded");
+    if (lead && k > 1) {
+      const revisions = await listMemoryRevisions(env.DB, {namespace: input.namespace, memoryId: lead.id});
+      const older = revisions.slice(0, Math.min(2, k - 1)).map((revision): RecallHit => ({
+        id: revision.id, revision_of: lead.id, version_status: "superseded", content: revision.content,
+        type: revision.type ?? lead.type, score: lead.score, source_layer: "memory", kind: "memory",
+        backed: true, source: revision.source, authored_by: revision.authored_by,
+        recorded_date: revision.written_at ?? revision.created_at, fact_key: revision.fact_key,
+        source_message_ids: parseStringArray(revision.source_message_ids)
+      }));
+      if (older.length) {
+        const remaining = allHits.filter(hit => hit !== lead).slice(0, k - 1 - older.length);
+        allHits.splice(0, allHits.length, lead, ...older, ...remaining);
+      }
+    }
+    allHits.sort((a,b) => (a.event_date ?? a.recorded_date ?? "").localeCompare(b.event_date ?? b.recorded_date ?? ""));
+  }
+  let evidence: RecallResult["evidence"];
+  if (exact) {
+    const refs = [...new Set(allHits.flatMap(hit => hit.source_message_ids ?? []))];
+    // For an uncited query, use the existing original-message search. Never quote a memory or a diary.
+    const ids = refs.length ? refs : (await searchQuotes(env.DB, {namespace: input.namespace, query, limit: 2}))
+      .flatMap(hit => hit.source_ids ?? [hit.id]);
+    const rows = await getMessagesByIds(env.DB, { namespace: input.namespace, ids: ids.slice(0, 8) });
+    const messages = rows.filter(m => m.role === "user" || (m.role === "assistant" && m.capture_kind !== "includes_tool" &&
+      (!m.source?.startsWith("gateway:") || m.capture_kind === "visible")));
+    evidence = { status: !messages.length ? "unavailable" :
+      messages.length < ids.length || messages.some(m => m.content.length > 400) ? "partial" : "available",
+      messages: messages.map(m => ({id:m.id, role:m.role, created_at:m.created_at, text:m.content.slice(0, 400)})) };
+  }
   return {
+    ...(evidence ? {evidence} : {}),
     hits: allHits,
     glossary_hits: glossaryHits,
     week_blocks: weekBlocks,

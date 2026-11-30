@@ -1,5 +1,5 @@
 import { object, type Protocol } from "./config";
-import { lastCacheableBlock, validateBody, type Body } from "./protocol";
+import { lastCacheableBlock, THINKING_BINDING_BETA, validateBody, type Body } from "./protocol";
 
 // Contract snapshot: 2026-09-07. Keep protocol envelopes separate from opaque
 // application data (JSON Schema, tool arguments/results, encrypted reasoning).
@@ -10,7 +10,7 @@ const fields = (s: string) => new Set(s.split(/\s+/));
 const TOP: Record<Protocol, Set<string>> = {
   messages: fields("model messages max_tokens system tools tool_choice thinking output_config output_format metadata stream stop_sequences temperature top_p top_k service_tier cache_control container mcp_servers context_management inference_geo speed"),
   chat: fields("model messages audio frequency_penalty function_call functions logit_bias logprobs max_completion_tokens max_tokens metadata modalities n parallel_tool_calls prediction presence_penalty prompt_cache_key prompt_cache_retention reasoning_effort response_format safety_identifier seed service_tier stop store stream stream_options temperature tool_choice tools top_logprobs top_p user verbosity web_search_options"),
-  responses: fields("model input instructions background conversation include max_output_tokens max_tool_calls metadata parallel_tool_calls previous_response_id prompt prompt_cache_key prompt_cache_retention reasoning safety_identifier service_tier store stream stream_options temperature text tool_choice tools top_logprobs top_p truncation user context_management")
+  responses: fields("model input instructions background conversation include max_output_tokens max_tool_calls metadata parallel_tool_calls previous_response_id prompt prompt_cache_key prompt_cache_options prompt_cache_retention reasoning safety_identifier service_tier store stream stream_options temperature text tool_choice tools top_logprobs top_p truncation user context_management")
 };
 const BLOCKS: Record<string, Set<string>> = {
   text: fields("type text cache_control citations"),
@@ -235,7 +235,7 @@ export function validateRequest(body: Body, protocol: Protocol, headers = new He
     if (t.display !== undefined) requireField(t.type !== "disabled" && ["summarized", "omitted"].includes(t.display), "thinking.display", "Use summarized or omitted with thinking enabled/adaptive.");
     if (t.block_binding !== undefined) {
       requireField(object(t.block_binding) && ["error", "drop_block"].includes(t.block_binding.prefix_mismatch_behavior), "thinking.block_binding", "Use prefix_mismatch_behavior: error or drop_block.");
-      requireField(headers.get("anthropic-beta")?.split(",").map(s => s.trim()).includes("thinking-binding-controls-2026-08-01"), "thinking.block_binding", "Requires anthropic-beta: thinking-binding-controls-2026-08-01.");
+      requireField(headers.get("anthropic-beta")?.split(",").map(s => s.trim()).includes(THINKING_BINDING_BETA), "thinking.block_binding", `Requires anthropic-beta: ${THINKING_BINDING_BETA}.`);
     }
     if (t.type !== "disabled") {
       requireField(body.temperature === undefined || body.temperature === 1, "temperature", "Thinking requests require the default temperature (omit it or use 1).");

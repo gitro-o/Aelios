@@ -2,6 +2,8 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { ADMIN_HTML } from '../src/api/admin/ui';
+import { describeSettings } from '../src/gateway/settings';
+import type { Env } from '../src/types';
 
 function panel(preferences: Record<string, string> = {}) {
   const storage = new Map(Object.entries(preferences));
@@ -9,7 +11,7 @@ function panel(preferences: Record<string, string> = {}) {
   const app = runInNewContext(`${script}\nmemoryAdmin()`, {
     localStorage: { getItem: (key: string) => storage.get(key) ?? null,
       setItem: (key: string, value: string) => storage.set(key, value) },
-    location: { origin: 'https://aelios.test' },
+    location: { origin: 'https://aelios.test' }, URLSearchParams,
     document: { documentElement: { dataset: {} } },
     window: { setTimeout() {} }
   });
@@ -238,6 +240,34 @@ test('late recall results and failures cannot cross an A-B-A identity switch', a
   }
 });
 
+test('original messages are loaded on demand and late results are dropped after a switch', async () => {
+  const { app } = panel();
+  await app.init();
+  const item = { source_ids: ['message'], sources: undefined };
+  const record = { id: 'recall-a', items: [item] };
+  app.recallHistory = [record];
+  let resolve: (data: unknown) => void = () => {};
+  const sources = { messages: [{ id: 'message', content: 'The full original.' }], missing: 0 };
+  app.request = (path: string) => {
+    assert.equal(path, '/api/gateway/recalls?identity=danjiu&recall=recall-a&item=0');
+    return new Promise(ok => { resolve = ok; });
+  };
+  const load = app.loadRecallSources(record, item, 0);
+  app.request = async () => ({ data: [] });
+  await app.selectIdentity('ningjiao');
+  await app.selectIdentity('danjiu');
+  resolve(sources);
+  await load;
+  assert.equal(item.sources, undefined);
+  const fresh = { source_ids: ['message'] };
+  const freshRecord = { id: 'recall-b', items: [fresh] };
+  app.recallHistory = [freshRecord];
+  app.request = async () => sources;
+  await app.loadRecallSources(freshRecord, fresh, 0);
+  assert.equal(app.recallHistory[0].items[0].sources, sources);
+  assert.match(ADMIN_HTML, /x-text="message\.content"/);
+});
+
 function settingsPanel(fail = () => false) {
   const { app } = panel();
   const sent: any[] = [];
@@ -282,6 +312,38 @@ function settingsPanel(fail = () => false) {
   return { app, sent, stored, maxInFlight: () => maxInFlight };
 }
 const item = (app: any, name: string) => app.gwItems().find((i: any) => i.name === name);
+
+test('every text field shows what clearing it will use in both languages', () => {
+  const { app } = panel();
+  app.gwGroups = describeSettings({} as Env, {}).groups;
+  for (const lang of ['zh', 'en']) {
+    app.lang = lang;
+    for (const field of app.gwItems().filter((entry: any) => entry.kind !== 'switch')) {
+      assert.ok(app.textSettingDefault(field).trim(), field.name);
+      assert.equal(field.value, '');
+    }
+  }
+  assert.match(ADMIN_HTML, /:aria-describedby="'default-' \+ item.name"/);
+  assert.match(ADMIN_HTML, /x-text="[^"]*textSettingDefault\(item\)"/);
+  assert.equal(app.textSettingDefault(item(app, 'DREAM_MODEL')), 'workers-ai/@cf/zai-org/glm-4.7-flash');
+  assert.match(app.textSettingDefault(item(app, 'DREAM_MAX_TOKENS')), /Workers AI 8000 tokens, provider default elsewhere/);
+  app.lang = 'zh';
+  assert.match(app.textSettingDefault(item(app, 'DREAM_MAX_TOKENS')), /其他线路由模型决定/);
+  item(app, 'DREAM_MODEL').saved = 'custom/model';
+  assert.equal(app.textSettingDefault(item(app, 'DIARY_MODEL')), 'custom/model');
+});
+
+test('blank values honor the deployment and legacy settings even while an override is saved', () => {
+  const { app } = panel();
+  const env = { DREAM_MODEL: 'deployment/model', DREAM_MAX_TOKENS: '8000', DAILY_DIGEST_MAX_TOKENS: '12000' };
+  app.gwGroups = describeSettings(env as Env, { DREAM_MODEL: 'saved/model', DREAM_MAX_TOKENS: '4000' }).groups;
+  assert.equal(app.textSettingDefault(item(app, 'DREAM_MODEL')), 'deployment/model');
+  assert.match(app.textSettingDefault(item(app, 'DREAM_MAX_TOKENS')), /^8000 tokens/);
+  assert.equal(item(app, 'DREAM_MAX_TOKENS').value, '4000');
+  app.gwGroups = describeSettings({ DAILY_DIGEST_MAX_TOKENS: '12000', DAILY_DIGEST_MODEL: 'legacy/model' } as Env, {}).groups;
+  assert.match(app.textSettingDefault(item(app, 'DREAM_MAX_TOKENS')), /^12000 tokens/);
+  assert.equal(app.textSettingDefault(item(app, 'DREAM_MODEL')), 'legacy/model');
+});
 
 test('a switch saves the moment it is flipped, sending only that one setting', async () => {
   const { app, sent } = settingsPanel();
@@ -373,13 +435,18 @@ test('assistant edits raise the save bar until saved or discarded', async () => 
   assert.equal(app.gwIdentities[0].modelsText, '*opus*');
   assert.equal(app.gwDirty(), false);
   app.gwAddress = 'https://new.test/v1';
+  app.gwIdentities[0].metOn = '2025-04-01';
   assert.equal(app.gwDirty(), true);
   await app.gwSave();
   assert.equal(sent.length, 1);
   assert.equal(sent[0].upstream.address, 'https://new.test/v1');
   assert.equal(sent[0].identities[0].slug, 'danjiu');
+  assert.equal(sent[0].identities[0].metOn, '2025-04-01');
   assert.equal(sent[0].settings, undefined);
   assert.equal(app.gwDirty(), false);
+  app.gwIdentities[0].metOn = '';
+  assert.equal(Object.hasOwn(app.gwPayload().identities[0], 'metOn'), false);
+  assert.match(ADMIN_HTML, /type="date" x-model="idn.metOn"/);
 });
 
 test('a new assistant shares the default space unless told otherwise, and an empty space points at the memories', async () => {
@@ -419,4 +486,79 @@ test('a new assistant shares the default space unless told otherwise, and an emp
     { slug: 'ningjiao', namespace: 'ning', keys: ['CHATBOX_API_KEY'], models: ['*'] }];
   await app.gwLoad();
   assert.equal(app.gwSpaceHint(app.gwIdentities[0]), null);
+});
+
+test('admin memory list paginates via cursor, deduplicates overlap, and searches by id', async () => {
+  const { app } = panel();
+  const requests: string[] = [];
+  app.request = async (path: string) => {
+    requests.push(path);
+    if (path.includes('cursor=100')) {
+      return {
+        data: [
+          { id: 'mem_overlap', type: 'fact', content: 'overlap item', fact_key: null, tags: [] },
+          { id: 'mem_older_152', type: 'fact', content: 'older memory', fact_key: null, tags: [] }
+        ],
+        paging: { limit: 100, cursor: null, has_more: false, count: 2 }
+      };
+    }
+    return {
+      data: [
+        { id: 'mem_recent_1', type: 'fact', content: 'recent memory', fact_key: null, tags: [] },
+        { id: 'mem_overlap', type: 'fact', content: 'overlap item', fact_key: null, tags: [] }
+      ],
+      paging: { limit: 100, cursor: '100', has_more: true, count: 2 }
+    };
+  };
+
+  await app.loadMemories();
+  assert.equal(app.memories.length, 2);
+  assert.equal(app.memoriesHasMore, true);
+  assert.equal(app.memoriesCursor, '100');
+
+  await app.loadMoreMemories();
+  assert.equal(requests.length, 2);
+  assert.match(requests[1], /cursor=100/);
+  assert.deepEqual(app.memories.map((item: any) => item.id), ['mem_recent_1', 'mem_overlap', 'mem_older_152']);
+  assert.equal(app.memoriesHasMore, false);
+  assert.equal(app.memoriesCursor, null);
+
+  app.memoryQuery = 'MEM_OLDER_152';
+  assert.deepEqual(app.filteredMemories().map((item: any) => item.id), ['mem_older_152']);
+  assert.match(ADMIN_HTML, /loadMoreMemories\(\)/);
+});
+
+test('stale loadMoreMemories response is ignored after switching memoryType', async () => {
+  const { app } = panel();
+  let releaseStalePage!: () => void;
+  app.request = async (path: string) => {
+    if (path.includes('cursor=100')) {
+      await new Promise<void>(resolve => { releaseStalePage = resolve; });
+      return {
+        data: [{ id: 'mem_stale_page2', type: 'fact', content: 'stale page 2', fact_key: null, tags: [] }],
+        paging: { limit: 100, cursor: null, has_more: false, count: 1 }
+      };
+    }
+    if (path.includes('type=event')) {
+      return {
+        data: [{ id: 'mem_event_1', type: 'event', content: 'event item', fact_key: null, tags: [] }],
+        paging: { limit: 100, cursor: null, has_more: false, count: 1 }
+      };
+    }
+    return {
+      data: [{ id: 'mem_all_1', type: 'fact', content: 'all page 1', fact_key: null, tags: [] }],
+      paging: { limit: 100, cursor: '100', has_more: true, count: 1 }
+    };
+  };
+
+  await app.loadMemories();
+  const pendingMore = app.loadMoreMemories();
+  app.memoryType = 'event';
+  await app.loadMemories();
+  releaseStalePage();
+  await pendingMore;
+
+  assert.deepEqual(app.memories.map((item: any) => item.id), ['mem_event_1']);
+  assert.equal(app.memoriesHasMore, false);
+  assert.equal(app.memoriesLoadingMore, false);
 });

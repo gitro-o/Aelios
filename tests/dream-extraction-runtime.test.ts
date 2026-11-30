@@ -1,17 +1,22 @@
 import { strict as assert } from "node:assert";
-import { readFileSync, readdirSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { readDreamFollowup } from "../src/db/dreamFollowup";
 import { invalidateSettingsCache } from "../src/gateway/config";
+import { runCandidateJudge } from "../src/memory/candidateJudge";
+import { runDiaryWriter } from "../src/memory/diaryWriter";
 import { runDailyMemoryDigest } from "../src/memory/dream/orchestrator";
 import { buildDigestPrompt, callDigestModel, runExtractPhase } from "../src/memory/dream/extractPhase";
 import { callDreamModelJson, DreamModelTimeoutError } from "../src/memory/dream/modelCall";
+import { runNightlyCatchup, runNightlyDream } from "../src/memory/dream/nightly";
+import { addDaysToDateLabel } from "../src/memory/dreamDates";
 import { extractDreamMemoriesFromMessages } from "../src/memory/dreamExtract";
 import { extractMemoriesFromMessages } from "../src/memory/extract";
 import { draftTriggersForMemory } from "../src/memory/triggers/build";
 import { callOpenAICompat } from "../src/proxy/openaiAdapter";
 import { callModelWithRetry } from "../src/utils/modelCall";
 import type { MessageRecord } from "../src/types";
+import { sqliteFixture } from "./support/sqlite";
 
 const DATE = "2026-09-18";
 const MODEL = "workers-ai/@cf/openai/gpt-oss-120b";
@@ -19,26 +24,7 @@ const DIGEST = { title: "一日整理", summary: "整理这一批合成对话。
 const REQUEST = { model: MODEL, messages: [{ role: "user" as const, content: "synthetic" }] };
 
 function fixture(t: TestContext, respond: (input: any, options?: any) => unknown | Promise<unknown>) {
-  const sqlite = new DatabaseSync(":memory:");
-  t.after(() => sqlite.close());
-  for (const file of readdirSync("migrations").filter(f => f.endsWith(".sql")).sort()) {
-    try { sqlite.exec(readFileSync(`migrations/${file}`, "utf8")); }
-    catch (error) { if (!String(error).includes("fts5")) throw error; }
-  }
-  const db: any = {
-    prepare(sql: string) {
-      const statement = sqlite.prepare(sql);
-      let values: any[] = [];
-      const query = {
-        bind(...args: any[]) { values = args; return query; },
-        async first() { return statement.get(...values) ?? null; },
-        async all() { return { results: statement.all(...values) }; },
-        async run() { return { meta: { changes: statement.run(...values).changes } }; }
-      };
-      return query;
-    },
-    async batch(queries: any[]) { return Promise.all(queries.map(query => query.run())); }
-  };
+  const { sqlite, db } = sqliteFixture(t);
   const env: any = { DB: db, DREAM_MODEL: MODEL, DREAM_TIME_ZONE: "UTC", DREAM_MAX_MESSAGES: "40",
     DREAM_STRATEGY: "review", AI: { run(_model: string, input: any, options?: any) { return respond(input, options); } } };
   invalidateSettingsCache();
@@ -53,7 +39,7 @@ function stageInput(count: number) {
   return { namespace: "default", dateLabel: DATE, startIso: `${DATE}T00:00:00.000Z`, endIso: "2026-09-19T00:00:00.000Z",
     messages: messages(count), existingMemories: [], hasMore: false };
 }
-function isDigest(input: any) { return String(input.messages?.[0]?.content).includes("不要输出思考过程"); }
+function isDigest(input: any) { return String(input.messages?.[0]?.content).includes("no reasoning"); }
 function seedMessages(sqlite: DatabaseSync, rows: MessageRecord[]) {
   for (const row of rows) sqlite.prepare("INSERT INTO messages (id, conversation_id, namespace, role, content, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
     .run(row.id, row.conversation_id, row.namespace, row.role, row.content, row.source, row.created_at);
@@ -116,13 +102,14 @@ test("the extraction call gets the same output budget as the digest, not a lower
   const seen: unknown[] = [];
   const { env } = fixture(t, input => { seen.push(input.max_tokens); return { response: '{"memories":[]}' }; });
   const input = { namespace: "default", messages: messages(1), speakers: null };
-  env.DREAM_MAX_TOKENS = "8000";
+  env.DREAM_MAX_TOKENS = "12000";
   await extractDreamMemoriesFromMessages(env, input);
   delete env.DREAM_MAX_TOKENS;
   await extractDreamMemoriesFromMessages(env, input);
   env.DREAM_MAX_TOKENS = "99999";
   await extractDreamMemoriesFromMessages(env, input);
-  assert.deepEqual(seen, [8000, 3000, 8000]);
+  // Unset on Workers AI: a roomy 8000 instead of the model's own 256-token default.
+  assert.deepEqual(seen, [12000, 8000, 65536]);
 });
 
 test("extract failure halves BOTH stages, retaining the unprocessed suffix", async (t) => {
@@ -172,6 +159,53 @@ test("a model deadline is reported distinctly and is not automatically retried",
   const result = await callDigestModel(env, "synthetic", { dateLabel: DATE, messageCount: 1, memoryCount: 0, hasMore: false, deadlineAt: Date.now() + 10 });
   assert.equal(result.reason, "model_timeout");
   assert.equal(calls, 1);
+});
+
+test("nightly review and diary finish before older catch-up, which respects the remaining budget", async (t) => {
+  const older = addDaysToDateLabel(DATE, -2, "UTC");
+  const steps: string[] = [];
+  const { env, db, sqlite } = fixture(t, input => {
+    if (input.questions) {
+      steps.push("review");
+      return { answers: { grounded: { noul: 0.9 }, worth: { noul: 0.1 } } };
+    }
+    if (!Array.isArray(input.messages)) return { data: [[0.1]] };
+    const prompt = String(input.messages?.[1]?.content);
+    if (prompt.includes("msg_older")) {
+      steps.push("older_digest");
+      return { response: "{}" };
+    }
+    if (prompt.startsWith("You are Aelios, writing a warm")) {
+      steps.push("diary");
+      return { response: JSON.stringify({ ...DIGEST, source_message_ids: ["msg_0"] }) };
+    }
+    steps.push(isDigest(input) ? "digest" : "extraction");
+    return { response: JSON.stringify(isDigest(input) ? DIGEST : extraction()) };
+  });
+  seedMessages(sqlite, [...messages(1), { ...messages(1)[0], id: "msg_older", created_at: `${older}T10:00:00.000Z` }]);
+  const deadlineAt = Date.now() + 12 * 60_000;
+  await runNightlyDream(env, "default", DATE, deadlineAt);
+  assert.deepEqual(steps, ["digest", "extraction", "review", "diary"]);
+  assert.equal((await readDreamFollowup(db, "default", DATE))?.review?.status, "done");
+  assert.equal((await readDreamFollowup(db, "default", DATE))?.diary?.status, "written");
+  assert.equal(sqlite.prepare("SELECT status FROM memory_candidates").get()?.status, "discarded");
+
+  assert.deepEqual(await runNightlyCatchup(env, "default", DATE, Date.now() + 20_000), []);
+  assert.equal(steps.length, 4);
+  await runNightlyCatchup(env, "default", DATE, deadlineAt);
+  assert.deepEqual(steps, ["digest", "extraction", "review", "diary", "older_digest"]);
+  assert.equal(sqlite.prepare("SELECT status FROM dream_runs WHERE date_label=?").get(older)?.status, "error");
+  assert.equal(sqlite.prepare("SELECT title FROM daily_log WHERE date=?").get(DATE)?.title, DIGEST.title);
+});
+
+test("an expired diary deadline never starts an inference or publishes a draft", async (t) => {
+  let calls = 0;
+  const { env, sqlite } = fixture(t, () => { calls++; throw new Error("unexpected model call"); });
+  seedMessages(sqlite, messages(1));
+  const result = await runDiaryWriter(env, "default", DATE, { deadlineAt: Date.now() });
+  assert.equal(result.reason, "model_timeout");
+  assert.equal(calls, 0);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM daily_log").get()?.n, 0);
 });
 
 test("a queued run that is disabled before execution still reaches a terminal state", async (t) => {
@@ -273,8 +307,8 @@ test("the digest prompt's output example is a format placeholder, not a sentence
   const prompt = buildDigestPrompt({ ...stageInput(2), existingMemories: [], speakers: null });
   assert.doesNotMatch(prompt, /这次 dream 合并了重复记忆/);
   assert.doesNotMatch(prompt, /"title":"夜间整理"/);
-  assert.match(prompt, /"title":"<12 字以内标题>"/);
-  assert.match(prompt, /不是示例内容，不要照抄/);
+  assert.match(prompt, /"title":"<short title>"/);
+  assert.match(prompt, /placeholders, never copy them verbatim/);
 });
 
 test("background calls through AI Gateway send no temperature: newer Claude models refuse the request when one is set", async (t) => {
@@ -301,4 +335,83 @@ test("background calls through AI Gateway send no temperature: newer Claude mode
     assert.equal(body.model, "anthropic/claude-haiku-5-5");
     assert.ok(!("temperature" in body), JSON.stringify(body).slice(0, 200));
   }
+});
+
+test("Dream grounds speaker and modality in the supplied batch; tool arguments and another space cannot attest speech", async (t) => {
+  const rows = messages(4);
+  Object.assign(rows[0], { content: "Should I abandon DSH?" });
+  Object.assign(rows[1], { content: "I decided to integrate ACP." });
+  Object.assign(rows[2], {
+    role: "assistant",
+    source: "gateway:gpt",
+    capture_kind: "visible",
+    content: "I prefer the small adapter."
+  });
+  Object.assign(rows[3], {
+    role: "assistant",
+    source: "gateway:gpt",
+    capture_kind: "includes_tool",
+    content: 'send {"text":"I promised to switch."}'
+  });
+  const proposal = (i: number, content: string, role: string, quote: string) => ({
+    type: "decision",
+    content,
+    attributed_role: role,
+    evidence_quote: quote,
+    source_message_ids: [rows[i].id]
+  });
+  const approved = proposal(1, "The user chose ACP.", "user", rows[1].content);
+  const spoken = proposal(2, "The assistant prefers the small adapter.", "assistant", rows[2].content);
+  const reply = {
+    memories: [
+      approved,
+      spoken,
+      proposal(0, "The user abandoned DSH.", "user", rows[0].content),
+      proposal(2, "The user prefers the adapter.", "user", rows[2].content),
+      proposal(2, "It promised forever.", "assistant", "forever"),
+      proposal(3, "It promised to switch.", "assistant", "I promised to switch."),
+      { ...spoken, source_message_ids: ["not-in-this-batch"] }
+    ]
+  };
+  const { env } = fixture(t, () => ({ response: JSON.stringify(reply) }));
+  const run = (batch: MessageRecord[]) =>
+    extractDreamMemoriesFromMessages(env, { namespace: "default", messages: batch, speakers: null });
+  const result = await run(rows);
+  assert.deepEqual(
+    result.memories.map((m) => [m.content, m.attributed_role, m.source_message_ids]),
+    [
+      [approved.content, "user", ["msg_1"]],
+      [spoken.content, "assistant", ["msg_2"]]
+    ]
+  );
+  assert.deepEqual((await run([])).memories, []);
+});
+
+test("nightly review lands a cited scoped decision with only the supplied state_of targets", async (t) => {
+  const rows = messages(1);
+  rows[0].content = "我决定就用 ACP。";
+  const proposed = {
+    type: "decision", content: "用户决定 Aelios 接入采用 ACP。", attributed_role: "user",
+    evidence_quote: rows[0].content, source_message_ids: [rows[0].id],
+    decision: { scope_key: "user/aelios/integration", value: "ACP", state_of: ["old", "not-shown"] },
+  };
+  const { env, sqlite } = fixture(t, input => input.questions
+    ? { answers: { grounded: { noul: 0.9 }, worth: { noul: 0.9 } } }
+    : { response: JSON.stringify(isDigest(input) ? { ...DIGEST, decisions: [proposed] } : { memories: [] }) });
+  env.CURRENT_STATE_PROJECTION = "on";
+  seedMessages(sqlite, rows);
+  sqlite.prepare("INSERT INTO memories(id,namespace,type,content,status,created_at,updated_at) VALUES('old','default','note','old','active','2026-09-17','2026-09-17')").run();
+  const result = await runDailyMemoryDigest(env, "default", { dateLabel: DATE });
+  assert.equal(result.ran, true);
+  assert.equal(sqlite.prepare("SELECT status FROM memory_candidates").get()?.status, "pending");
+  assert.equal(sqlite.prepare("SELECT id FROM memories WHERE source='scoped_decision'").get(), undefined);
+  assert.equal((await runCandidateJudge(env, "default")).approved, 1);
+  const saved = sqlite.prepare("SELECT * FROM memories WHERE source='scoped_decision'").get();
+  assert.ok(saved);
+  assert.equal(saved.fact_key, "decision:user/aelios/integration");
+  assert.deepEqual(JSON.parse(String(saved.provenance)).state_of, ["old"]);
+  assert.deepEqual(JSON.parse(String(saved.source_message_ids)), [rows[0].id]);
+  const lifecycle = sqlite.prepare("SELECT valid_as_of FROM memory_lifecycle WHERE memory_id=?").get(saved.id);
+  assert.ok(lifecycle);
+  assert.equal(lifecycle.valid_as_of, rows[0].created_at);
 });

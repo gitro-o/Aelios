@@ -8,7 +8,8 @@ import {
   handleWeeklyApproveAdmin
 } from "./api/admin";
 import { handleHealth } from "./api/health";
-import { handleVectorBackfill, handleVectorDoctor, handleVectorHealth, handleVectorReindex } from "./api/debug";
+import { handleDeploymentUpdate } from "./api/admin/deploymentUpdate";
+import { handleFtsReconcile, handleVectorBackfill, handleVectorDoctor, handleVectorHealth, handleVectorReindex } from "./api/debug";
 import { handleDreamHarvest, handleDreamResolve, handleDreamRun, handleDreamStatus } from "./api/dream";
 import { handleGateway } from "./gateway/handler";
 import { handleHookIdentities, handleHookRecall, handleHookRecord } from "./gateway/hook";
@@ -31,17 +32,18 @@ import {
 } from "./api/memories";
 import { handleMcp } from "./api/mcp";
 import { handleNotebookApi } from "./api/notebook";
+import { handleHandoffApi } from "./api/handoff";
 import { handleRawMessage } from "./api/raw";
 import { handleImportApi } from "./api/transfer";
+import { pruneChatArchive } from "./db/chatArchive";
 import { handleModelCatalog, handleModelTest, handleModels } from "./api/models";
 import { handleRelationsGraph } from "./api/relations";
-import { runCandidateJudge } from "./memory/candidateJudge";
-import { runDailyMemoryDigest, runDreamBackfill } from "./memory/dailyDigest";
-import { writeDiaryAfterDream } from "./memory/diaryWriter";
+import { getTargetDigestDateLabel } from "./memory/dreamDates";
+import { readDreamTimeZone } from "./memory/dreamEnv";
+import { DREAM_BACKGROUND_BUDGET_MS, runNightlyCatchup, runNightlyDream } from "./memory/dream/nightly";
 import { backfillFts } from "./memory/fts";
 import { runVectorBackfill } from "./memory/vectorBackfill";
 import {
-  runDiaryTrigger,
   runGithubDailyTrigger,
   runMonthlyRollupTrigger,
   runWeeklyRollupTrigger
@@ -52,6 +54,7 @@ import type { Env, QueueMessage } from "./types";
 import { openAiError } from "./utils/json";
 
 const DAILY_MAINTENANCE_CRON = "10 20 * * *";
+const MAINTENANCE_RESERVE_MS = 2 * 60_000;
 
 const GATEWAY_ENDPOINTS: Record<string, Protocol> = {
   "chat/completions": "chat",
@@ -71,40 +74,15 @@ function getDailyDigestNamespace(env: Env): string {
   return env.DREAM_NAMESPACE?.trim() || "default";
 }
 
-function getDailyDigestMaxRuns(env: Env): number {
-  const parsed = Number(env.DREAM_MAX_RUNS || env.DAILY_DIGEST_MAX_RUNS || 10);
-  if (!Number.isFinite(parsed)) return 10;
-  return Math.min(Math.max(Math.floor(parsed), 1), 10);
-}
-
-async function runDailyMemoryDigestBatches(env: Env, namespace: string): Promise<unknown[]> {
-  const results: unknown[] = [];
-  const maxRuns = getDailyDigestMaxRuns(env);
-
-  for (let i = 0; i < maxRuns; i += 1) {
-    const result = await runDailyMemoryDigest(env, namespace, { trigger: "cron" });
-    results.push({ type: "primary", result });
-    if (!result.ran || !result.stats?.hasMore) break;
-  }
-
-  const backfill = await runDreamBackfill(env, namespace, { maxDates: 2, lookback: 3 });
-  for (const item of backfill) {
-    results.push({ type: "backfill", date_label: item.dateLabel, result: item.result });
-    // The nightly diary only visits yesterday, so an older date finished here would keep its dream draft as its diary.
-    if (item.result.ran) {
-      results.push({ type: "backfill_diary", date_label: item.dateLabel, result: await writeDiaryAfterDream(env, namespace, item.dateLabel) });
-    }
-  }
-
-  return results;
-}
-
 export default {
   async fetch(request: Request, deployed: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/admin/gateway") return new Response(null, { status: 302, headers: { location: "/admin", "cache-control": "no-store" } });
     // The admin endpoints report and edit the deployed values, so they run before the overrides.
+    if (url.pathname === "/api/admin/update" || url.pathname.startsWith("/api/admin/update/")) {
+      return handleDeploymentUpdate(request, deployed, ctx);
+    }
     if (url.pathname === "/api/gateway/config") return handleGatewayAdmin(request, deployed);
     if (request.method === "GET" && url.pathname === "/api/gateway/env") return handleGatewayEnv(request, deployed);
     if (request.method === "GET" && url.pathname === "/api/gateway/spaces") return handleGatewaySpaces(request, deployed);
@@ -204,6 +182,8 @@ export default {
       return handleGlossaryApi(request, env);
     }
 
+    if (url.pathname === "/v1/handoff") return handleHandoffApi(request, env);
+
     if (url.pathname === "/v1/notebook" || url.pathname.startsWith("/v1/notebook/")) {
       return handleNotebookApi(request, env);
     }
@@ -260,6 +240,10 @@ export default {
       return handleVectorBackfill(request, env);
     }
 
+    if (request.method === "POST" && url.pathname === "/v1/fts-reconcile") {
+      return handleFtsReconcile(request, env);
+    }
+
     if (request.method === "GET" && url.pathname === "/admin/dream/harvest") {
       return handleDreamHarvest(request, env);
     }
@@ -283,7 +267,7 @@ export default {
     const env = applySettings(deployed, await loadSettings(deployed));
     for (const message of batch.messages) {
       try {
-        await handleQueueMessage(message.body, env);
+        await handleQueueMessage(message.body, env, message.attempts > 1);
         message.ack();
       } catch (error) {
         console.error("queue message failed", error);
@@ -293,6 +277,7 @@ export default {
   },
 
   async scheduled(controller: ScheduledController, deployed: Env, ctx: ExecutionContext): Promise<void> {
+    const startedAt = Date.now();
     const env = applySettings(deployed, await loadSettings(deployed));
     const cron = controller.cron;
     const shouldRunDailyMaintenance = !cron || cron === DAILY_MAINTENANCE_CRON;
@@ -303,43 +288,41 @@ export default {
     }
 
     ctx.waitUntil(keepChatGptAlive(deployed));
+    if (env.CHAT_ARCHIVE_RETENTION_DAYS) {
+      ctx.waitUntil(pruneChatArchive(env.DB, env.CHAT_ARCHIVE_RETENTION_DAYS).catch((error) =>
+        console.error("chat archive retention failed", error)
+      ));
+    }
 
     ctx.waitUntil(
       (async () => {
         const config = await loadConfig(env);
         const namespaces = [...new Set([getDailyDigestNamespace(env),
           ...config.identities.filter(i => i.models.length).map(i => identityNamespace(i))])];
+        const dateLabel = getTargetDigestDateLabel(readDreamTimeZone(env), new Date(startedAt));
+        const deadlineAt = startedAt + DREAM_BACKGROUND_BUDGET_MS;
+        for (const namespace of namespaces) {
+          try {
+            const results = await runNightlyDream(env, namespace, dateLabel, deadlineAt);
+            console.log("scheduled nightly dream", { namespace, dateLabel, results });
+          } catch (error) {
+            console.error("scheduled nightly dream failed", { namespace, dateLabel, error });
+          }
+        }
+
         for (const namespace of namespaces) {
           try {
             const results: unknown[] = [];
 
-            const dreamResults = await runDailyMemoryDigestBatches(env, namespace);
-            results.push({ type: "dream_batches", results: dreamResults });
-
             try {
-              results.push({ type: "candidate_judge", result: await runCandidateJudge(env, namespace) });
+              const catchup = await runNightlyCatchup(env, namespace, dateLabel, deadlineAt - MAINTENANCE_RESERVE_MS);
+              if (catchup.length) results.push({ type: "dream_catchup", results: catchup });
             } catch (error) {
-              console.error("scheduled candidate judge failed", {
-                namespace,
-                error: error instanceof Error ? error.message : String(error)
-              });
-              results.push({ type: "candidate_judge", result: { ran: false, error: String(error) } });
+              console.error("scheduled dream catch-up failed", { namespace, dateLabel, error });
             }
-
-            // Rollup phase triggers (diary → github∥retention → weekly → monthly). Order preserved.
-            let diaryWriter: Awaited<ReturnType<typeof runDiaryTrigger>> | undefined;
-            try {
-              diaryWriter = await runDiaryTrigger(env, namespace);
-            } catch (error) {
-              console.error("scheduled diary writer failed", {
-                namespace,
-                error: error instanceof Error ? error.message : String(error)
-              });
-            }
-            results.push({ type: "diary_writer", result: diaryWriter ?? { ok: false } });
 
             const [retentionResult, githubResult] = await Promise.all([
-              runMemoryRetention(env, namespace).then(
+              runMemoryRetention(env, namespace, { nightly: true }).then(
                 (retention) => ({ ok: true as const, retention }),
                 (error) => {
                   console.error("scheduled memory retention failed", { namespace, error: String(error) });

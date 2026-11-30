@@ -6,21 +6,22 @@
  * Callers keep their own JSON parsing, result normalization and model-name
  * resolution. Throws after the final retry.
  */
+import { dreamOutputLimit } from "../memory/dreamEnv";
 import { callOpenAICompat } from "../proxy/openaiAdapter";
 import type { Env, OpenAIChatRequest, OpenAIChatResponse } from "../types";
 
 export const MODEL_RETRY_BACKOFF_MS = [2000, 8000];
 
-const DEFAULT_SYSTEM_PROMPT = "你是严格的 JSON 生成器。你只输出 JSON，不要输出思考过程。";
+const DEFAULT_SYSTEM_PROMPT = "You are a strict JSON generator. Output valid JSON only, with no markdown fences and no reasoning.";
 
 export interface ModelCallRequest {
   model: string;
   prompt: string;
-  maxTokens?: number;
   backoffMs?: number[]; // default [2000, 8000]; pass [] for a single attempt
   systemPrompt?: string; // default JSON-generator system prompt
   logPrefix?: string; // default "model_call"
   logMeta?: Record<string, unknown>;
+  signal?: AbortSignal;
 }
 
 export class ModelCallError extends Error {
@@ -99,12 +100,20 @@ export async function callModelWithRetry(env: Env, req: ModelCallRequest): Promi
       { role: "system", content: req.systemPrompt ?? DEFAULT_SYSTEM_PROMPT },
       { role: "user", content: req.prompt }
     ],
-    ...(req.maxTokens !== undefined ? { max_tokens: req.maxTokens } : {}),
+    ...dreamOutputLimit(env, req.model),
     response_format: { type: "json_object" },
     stream: false
   };
 
+  console.log(`${logPrefix}: calling model`, {
+    ...req.logMeta,
+    model: request.model,
+    promptChars: req.prompt.length,
+    maxTokens: request.max_tokens
+  });
+
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    req.signal?.throwIfAborted();
     if (attempt > 0) {
       const waitMs = backoffMs[attempt - 1] ?? backoffMs.at(-1) ?? 8000;
       console.warn(`${logPrefix}: retrying model call after non-ok response`, {
@@ -115,10 +124,11 @@ export async function callModelWithRetry(env: Env, req: ModelCallRequest): Promi
         backoffMs: waitMs
       });
       await delay(waitMs);
+      req.signal?.throwIfAborted();
     }
 
     try {
-      const response = await callOpenAICompat(env, request);
+      const response = await callOpenAICompat(env, request, undefined, req.signal);
       const elapsedMs = Date.now() - startedAt;
       if (!response.ok) {
         const retriable = isRetriableModelStatus(response.status);
@@ -145,7 +155,7 @@ export async function callModelWithRetry(env: Env, req: ModelCallRequest): Promi
       const reasoning = typeof message?.reasoning_content === "string" ? message.reasoning_content.trim() : "";
       return content || reasoning;
     } catch (error) {
-      if (error instanceof ModelCallError) throw error;
+      if (error instanceof ModelCallError || req.signal?.aborted) throw error;
       const elapsedMs = Date.now() - startedAt;
       const message = error instanceof Error && error.message ? error.message : String(error);
       console.error(`${logPrefix} model failed`, {

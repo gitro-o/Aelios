@@ -1,3 +1,4 @@
+import { revokedMemoryIds } from "../db/v2/revocation";
 import { listMemoriesPage } from "../db/memories";
 import { fetchMemoryLifecycleRows } from "../db/v2";
 import type { Env, MemoryApiRecord, MemoryRecord } from "../types";
@@ -194,7 +195,8 @@ async function exportFromVectorize(
       phase2Fetched += vectors.length;
       for (const v of vectors) {
         // getByIds returns VectorizeMatch-shaped objects with metadata
-        records.push(vectorMatchToExportRecord(v as unknown as VectorizeMatch));
+        const record = vectorMatchToExportRecord(v as unknown as VectorizeMatch);
+        if (record.metadata.namespace === input.namespace) records.push(record);
       }
     } catch (err) {
       // Partial result — return what we have plus the error
@@ -217,7 +219,7 @@ async function listActiveMemoryRecords(
   input: { namespace: string; type?: string | null }
 ): Promise<MemoryRecord[]> {
   const records: MemoryRecord[] = [];
-  let offset = 0;
+  let cursor: string | null = null;
 
   for (;;) {
     const page = await listMemoriesPage(env.DB, {
@@ -225,12 +227,12 @@ async function listActiveMemoryRecords(
       type: input.type || undefined,
       status: "active",
       limit: EXPORT_PAGE_SIZE,
-      offset
+      cursor
     });
 
     records.push(...page.records);
-    if (!page.hasMore || page.nextOffset === null) break;
-    offset = page.nextOffset;
+    if (!page.hasMore || !page.nextCursor) break;
+    cursor = page.nextCursor;
   }
 
   return records;
@@ -269,7 +271,8 @@ export async function exportMemories(env: Env, input: MemoryExportInput): Promis
   let source: "vectorize" | "d1";
 
   if (vectorize.records.length > 0 || !vectorize.error) {
-    data = vectorize.records;
+    const revoked = await revokedMemoryIds(env.DB, input.namespace, vectorize.records.map(r => r.id));
+    data = vectorize.records.filter(r => !revoked.has(r.id));
     source = "vectorize";
   } else {
     data = await exportFromD1(env, { namespace: input.namespace, type: input.type });
@@ -315,6 +318,7 @@ interface ExportMemoryDbRow {
   created_at: string;
   updated_at: string;
   valid_as_of: string | null;
+  valid_until: string | null;
   authored_by: string | null;
   response_tendency: string | null;
 }
@@ -338,7 +342,7 @@ export async function loadExportRows(
     const page = await db
       .prepare(
         `SELECT m.id, m.type, m.content, COALESCE(m.fact_key, lc.fact_key) AS fact_key, m.tags, m.importance, m.confidence,
-           m.pinned, m.source, m.source_message_ids, m.created_at, m.updated_at, lc.valid_as_of,
+           m.pinned, m.source, m.source_message_ids, m.created_at, m.updated_at, lc.valid_as_of, lc.valid_until,
            m.authored_by, m.response_tendency
          FROM memories m
          LEFT JOIN memory_lifecycle lc ON lc.memory_id = m.id
@@ -365,6 +369,7 @@ export async function loadExportRows(
         created_at: row.created_at,
         updated_at: row.updated_at,
         valid_as_of: row.valid_as_of,
+        valid_until: row.valid_until,
         authored_by: row.authored_by,
         response_tendency: row.response_tendency
       });

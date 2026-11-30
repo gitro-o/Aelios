@@ -1,3 +1,5 @@
+import { WORLD_FACT_TYPE } from "../memory/canonicalTypes";
+import { deleteFtsRowsByIds } from "../memory/fts";
 import { nowIso } from "../utils/time";
 
 // ---------------------------------------------------------------------------
@@ -19,24 +21,35 @@ export async function deleteOldMessages(
   namespace: string,
   cutoff: string
 ): Promise<number> {
-  try {
-    await db
+  let deletedTotal = 0;
+  for (;;) {
+    const batch = await db
       .prepare(
-        `DELETE FROM message_fts
-         WHERE message_id IN (
-           SELECT id FROM messages WHERE namespace = ? AND created_at < ?
-         )`
+        `SELECT id FROM messages
+         WHERE namespace = ? AND created_at < ?
+         LIMIT ?`
       )
-      .bind(namespace, cutoff)
+      .bind(namespace, cutoff, RETENTION_BATCH_SIZE)
+      .all<{ id: string }>();
+    const ids = (batch.results ?? []).map((row) => row.id);
+    if (ids.length === 0) break;
+
+    try {
+      await deleteFtsRowsByIds(db, "message_fts", "message_id", ids);
+    } catch (error) {
+      console.error("retention: message fts cleanup failed", error);
+    }
+
+    const placeholders = ids.map(() => "?").join(", ");
+    const result = await db
+      .prepare(`DELETE FROM messages WHERE namespace = ? AND id IN (${placeholders})`)
+      .bind(namespace, ...ids)
       .run();
-  } catch (error) {
-    console.error("retention: message fts cleanup failed", error);
+    const deleted = result.meta.changes ?? 0;
+    deletedTotal += deleted;
+    if (ids.length < RETENTION_BATCH_SIZE || deleted === 0) break;
   }
-  const result = await db
-    .prepare("DELETE FROM messages WHERE namespace = ? AND created_at < ?")
-    .bind(namespace, cutoff)
-    .run();
-  return result.meta.changes ?? 0;
+  return deletedTotal;
 }
 
 // ---------------------------------------------------------------------------
@@ -98,6 +111,20 @@ export interface ExpiredMemoryRef {
   vector_id: string | null;
 }
 
+export async function archiveEndedMemories(db: D1Database, namespace: string, now = nowIso()): Promise<ExpiredMemoryRef[]> {
+  const tag = db.prepare(`UPDATE memory_lifecycle SET review_reason='valid_until_elapsed'
+    WHERE namespace=? AND julianday(valid_until) <= julianday(?) AND memory_id IN (
+      SELECT id FROM memories WHERE namespace=? AND status='active' AND COALESCE(version_status, 'current') != 'superseded'
+    )`).bind(namespace, now, namespace);
+  const archive = db.prepare(`UPDATE memories SET status='archived', updated_at=?
+    WHERE namespace=? AND status='active' AND COALESCE(version_status, 'current') != 'superseded' AND id IN (
+      SELECT memory_id FROM memory_lifecycle WHERE namespace=? AND review_reason='valid_until_elapsed'
+        AND julianday(valid_until) <= julianday(?)
+    ) RETURNING id, vector_id`).bind(now, namespace, namespace, now);
+  const [, result] = await db.batch<ExpiredMemoryRef>([tag, archive]);
+  return result.results ?? [];
+}
+
 export async function expireOldMemories(
   db: D1Database,
   namespace: string,
@@ -117,6 +144,7 @@ export async function expireOldMemories(
          AND m.status = 'active'
          AND m.pinned = 0
          AND m.type NOT IN ('identity', 'persona')
+         AND lc.valid_until IS NULL
          AND MAX(
            m.updated_at,
            COALESCE(lc.last_injected_at, m.updated_at),
@@ -180,6 +208,38 @@ export async function listHardDeletableMemories(
 }
 
 // ---------------------------------------------------------------------------
+// memories: list stale active world_fact rows for direct hard delete —
+//           non-pinned world_fact memories whose latest activity
+//           (updated_at / last_injected_at / last_seen_at) is older than cutoff.
+// ---------------------------------------------------------------------------
+
+export async function listStaleWorldFacts(
+  db: D1Database,
+  namespace: string,
+  cutoff: string
+): Promise<HardDeletableMemory[]> {
+  const result = await db
+    .prepare(
+      `SELECT m.id, m.vector_id
+       FROM memories m
+       LEFT JOIN memory_lifecycle lc ON lc.memory_id = m.id
+       WHERE m.namespace = ?
+         AND m.status = 'active'
+         AND m.pinned = 0
+         AND m.type = ?
+         AND lc.valid_until IS NULL
+         AND MAX(
+           m.updated_at,
+           COALESCE(lc.last_injected_at, m.updated_at),
+           COALESCE(lc.last_seen_at, m.updated_at)
+         ) < ?`
+    )
+    .bind(namespace, WORLD_FACT_TYPE, cutoff)
+    .all<HardDeletableMemory>();
+  return result.results ?? [];
+}
+
+// ---------------------------------------------------------------------------
 // memories: hard delete by ids (single batch).
 //           Caller is responsible for batching via hardDeleteMemoriesBatched.
 // ---------------------------------------------------------------------------
@@ -192,10 +252,7 @@ async function hardDeleteMemoriesBatch(
   if (ids.length === 0) return 0;
   const placeholders = ids.map(() => "?").join(", ");
   try {
-    await db
-      .prepare(`DELETE FROM memory_fts WHERE memory_id IN (${placeholders})`)
-      .bind(...ids)
-      .run();
+    await deleteFtsRowsByIds(db, "memory_fts", "memory_id", ids);
   } catch (error) {
     console.error("retention: memory fts hard-delete cleanup failed", error);
   }
@@ -207,6 +264,14 @@ async function hardDeleteMemoriesBatch(
       .run();
   } catch (error) {
     console.error("retention: memory revisions hard-delete cleanup failed", error);
+  }
+  try {
+    await db
+      .prepare(`DELETE FROM memory_lifecycle WHERE memory_id IN (${placeholders})`)
+      .bind(...ids)
+      .run();
+  } catch (error) {
+    console.error("retention: memory lifecycle hard-delete cleanup failed", error);
   }
   const result = await db
     .prepare(
@@ -258,13 +323,11 @@ export async function writeCursor(
   name: string,
   value: string
 ): Promise<void> {
-  const now = nowIso();
-  await db
-    .prepare(
-      `INSERT INTO processing_cursors (name, value, updated_at)
-       VALUES (?, ?, ?)
-       ON CONFLICT(name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-    )
-    .bind(name, value, now)
-    .run();
+  await bindWriteCursor(db, name, value).run();
+}
+
+export function bindWriteCursor(db: D1Database, name: string, value: string): D1PreparedStatement {
+  return db.prepare(`INSERT INTO processing_cursors (name, value, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`)
+    .bind(name, value, nowIso());
 }

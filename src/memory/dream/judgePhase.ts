@@ -1,9 +1,11 @@
+import { getMessagesByIds } from "../../db/messages";
 import { createMemoryCandidate } from "../../db/v2";
-import type { Env } from "../../types";
+import type { Env, MessageRecord } from "../../types";
 import { newId } from "../../utils/ids";
 import { nowIso } from "../../utils/time";
-import { findSimilarActiveMemory } from "../dedupGate";
+import { dreamOrigin } from "../provenance";
 import type { ExtractedMemory } from "../extract";
+import { queueDailyDecision } from "./dailyDecisions";
 import {
   type DailyDigestResult,
   type DigestMemoryDelete,
@@ -58,7 +60,11 @@ export async function recordDreamReviewProposal(
       "dream_review_proposal",
       JSON.stringify({
         date: input.dateLabel,
-        message_ids: input.messageIds,
+        message_ids: [...new Set([
+          ...(input.digest.source_message_ids ?? []),
+          ...[...(input.digest.memories_to_add ?? []), ...(input.digest.memories_to_update ?? []),
+            ...(input.digest.memories_to_delete ?? [])].flatMap(item => item.source_message_ids ?? [])
+        ])].filter(id => input.messageIds.includes(id)),
         title: input.digest.title ?? null,
         summary: input.digest.summary ?? null,
         memories_to_add: input.digest.memories_to_add ?? [],
@@ -72,36 +78,44 @@ export async function recordDreamReviewProposal(
 
 export async function queueDreamExtractedMemories(
   env: Env,
-  input: { namespace: string; memories: ExtractedMemory[]; messageIds: string[] }
+  input: { namespace: string; memories: ExtractedMemory[]; messageIds: string[]; messages?: MessageRecord[];
+    digestDecisions?: ExtractedMemory[]; contextIds?: string[]; guard?: D1PreparedStatement }
 ): Promise<number> {
   let queued = 0;
-  for (const memory of input.memories) {
+  const digestDecisions = input.digestDecisions ?? [];
+  const proposals = [...digestDecisions, ...input.memories.filter(memory => !digestDecisions.includes(memory))];
+  const allowed = new Set(input.messageIds);
+  const decisionIds = [...new Set(proposals.filter(memory => memory.decision)
+    .flatMap(memory => memory.source_message_ids.filter(id => allowed.has(id))))];
+  const messages = input.messages?.filter(message => allowed.has(message.id)) ??
+    await getMessagesByIds(env.DB, { namespace: input.namespace, ids: decisionIds });
+  for (const memory of proposals) {
+    if (digestDecisions.includes(memory) && !memory.evidence_quote) continue;
     try {
-      let targetMemoryId: string | null = null;
-      let decisionNote: string | null = null;
-      const hit = await findSimilarActiveMemory(env, {
-        namespace: input.namespace,
-        content: memory.content
-      });
-      if (hit) {
-        targetMemoryId = hit.memory.id;
-        decisionNote = `dedup_gate: similar to ${hit.memory.id} (score=${hit.score.toFixed(2)})`;
+      if (memory.decision && await queueDailyDecision(env, input.namespace, memory, messages, {
+        recallIds: input.contextIds, guard: input.guard
+      })) {
+        queued += 1;
+        continue;
       }
       await createMemoryCandidate(env.DB, {
         namespace: input.namespace,
         type: memory.type,
         content: memory.content,
-        factKey: memory.fact_key ?? null,
+        factKey: memory.decision || memory.fact_key?.startsWith("decision:user/") ? null : memory.fact_key ?? null,
         confidence: memory.confidence,
         importance: memory.importance,
         tags: memory.tags,
-        sourceMessageIds: memory.source_message_ids.length ? memory.source_message_ids : input.messageIds,
+        sourceMessageIds: memory.source_message_ids,
+        provenance: { ...dreamOrigin(memory.source_message_ids, { messages: input.messageIds, dates: memory.context_dates }), attributed_actor: memory.attributed_role ?? "unknown",
+          evidence_relation: memory.attributed_role ? "paraphrase" : "interpretation" },
         source: "dream_extract",
-        targetMemoryId,
-        decisionNote
-      });
+        validFrom: memory.valid_from ?? null,
+        validUntil: memory.valid_until ?? null
+      }, input.guard);
       queued += 1;
     } catch (error) {
+      if (input.guard && !String(error).includes("revoked memory input")) throw error;
       console.warn("dream: failed to queue extracted memory", {
         namespace: input.namespace,
         error: error instanceof Error ? error.message : String(error)

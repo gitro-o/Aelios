@@ -10,6 +10,8 @@
     "setup:cloudflare": "node scripts/setup-cloudflare.mjs",
     "deploy:cloudflare": "npm run deploy",
     "deploy:bare": "wrangler deploy --keep-vars",
+    "release:bundle": "node scripts/release-bundle.mjs",
+    "release:keygen": "node scripts/release-keygen.mjs",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.tests.json",
     "lint": "biome lint . --max-diagnostics=none",
     "test:gateway": "node --import tsx --test tests/gateway.test.ts tests/request-contract.test.ts tests/hook.test.ts",
@@ -17,7 +19,8 @@
     "test:diary": "node --import tsx --test tests/diary-grounding.test.ts",
     "test:admin": "node --import tsx --test tests/admin-selector.test.ts",
     "test": "node --import tsx --test tests/*.test.ts",
-    "verify": "npm run typecheck && npm test && node scripts/verify-vector-memory-write.mjs && node --import tsx scripts/verify-sanitize.mjs && node --import tsx scripts/verify-week-blocks.mjs",
+    "eval:recall": "node --import tsx scripts/eval/recall/run.ts",
+    "verify": "npm run typecheck && npm test && node scripts/verify-vector-memory-write.mjs && node --import tsx scripts/verify-sanitize.mjs && node --import tsx scripts/verify-week-blocks.mjs && node scripts/verify-d1-migrations.mjs",
     "vectorize:clean": "node scripts/clean-vectorize-memory.mjs",
     "vectorize:clean:llm": "node scripts/llm-clean-vectorize-memory.mjs",
     "memory:deep-clean": "node scripts/deep-clean-memories.mjs",
@@ -33,11 +36,11 @@
     }
   },
   "devDependencies": {
-    "@biomejs/biome": "^1.9.4",
-    "@cloudflare/workers-types": "^4.20250927.0",
-    "@types/node": "^22.10.0",
-    "tsx": "^4.23.13",
-    "typescript": "^5.9.3",
-    "wrangler": "^4.40.2"
+    "@biomejs/biome": "^2.6.8",
+    "@cloudflare/workers-types": "^5.20261120.1",
+    "@types/node": "^22.20.5",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.165.0"
   }
 }

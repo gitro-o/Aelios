@@ -1,4 +1,5 @@
 import type { AuthResult, Env } from "../types";
+import { isCalendarDate } from "../utils/time";
 import { validateSettings } from "./settings";
 
 export const PROTOCOLS = ["chat", "messages", "responses"] as const;
@@ -37,7 +38,7 @@ export interface Identity {
   keys: AuthResult["keyName"][];
   /** Main models: recalled and recorded. Every other model passes through quietly. */
   models: string[];
-  /** Omitted means auto: drop_block on the native Anthropic line, passthrough elsewhere. */
+  /** Omitted means auto: try drop_block for Claude Messages requests, including native Anthropic. */
   anthropicThinking?: "auto" | "passthrough" | "drop_block";
   /** Omitted means on: coding agents are recorded as conversation only (see coding.ts). False records everything. */
   codingFilter?: boolean;
@@ -46,6 +47,8 @@ export interface Identity {
   userName?: string;
   /** 助手显示名。Dream / 日记 / 周月卷 / 审核写事实时用这个名字，不要写 assistant/助手。空则回退到 slug。 */
   assistantName?: string;
+  /** First meeting as a calendar date for the admin Home card. */
+  metOn?: string;
 }
 export interface GatewayConfig {
   version: 3;
@@ -130,6 +133,7 @@ export function validateConfig(value: unknown): GatewayConfig {
       `${where}: userName must be text (max 32 characters)`);
     check(identity.assistantName === undefined || text(identity.assistantName) && identity.assistantName.trim().length <= 32 && !/[\r\n]/.test(identity.assistantName),
       `${where}: assistantName must be text (max 32 characters)`);
+    check(identity.metOn === undefined || isCalendarDate(identity.metOn), `${where}: metOn must be a calendar date in YYYY-MM-DD format`);
     // 主模型自己审候选这条路拆了 (只剩 clef 和 MCP)，旧配置里的这两项下次保存时顺手清掉。
     delete identity.judgeModel;
     delete identity.judgeWithMainModel;
@@ -194,6 +198,11 @@ export function identitySpeakers(identity: Identity | undefined): DreamSpeakers 
     userName,
     assistantName: identity.assistantName?.trim() || identity.slug
   };
+}
+
+/** What the user calls this assistant, when known. The slug counts only once a user name is set, as in Dream. */
+export function assistantNameOf(identity: Identity): string | null {
+  return identitySpeakers(identity)?.assistantName ?? (identity.assistantName?.trim() || null);
 }
 
 export function speakersForNamespace(config: GatewayConfig, namespace: string): DreamSpeakers | null {

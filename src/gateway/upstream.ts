@@ -1,10 +1,12 @@
 import type { Env } from "../types";
-import { GATEWAY_HOST_RE, gatewayInAddress, isMainModel, PATHS, stripAddress, type GatewayConfig, type Identity, type Protocol } from "./config";
-import { applyThinkingPolicy, PROTECTED_TOOL_FIELDS, rejectedFieldNames, sanitizeCacheControl, STRIPPABLE_TOOL_FIELDS, stripToolField, type Body } from "./protocol";
+import { GATEWAY_HOST_RE, gatewayInAddress, identityNamespace, isMainModel, PATHS, stripAddress, type GatewayConfig, type Identity, type Protocol } from "./config";
+import { appendMemory, applyThinkingPolicy, PROTECTED_TOOL_FIELDS, rejectedFieldNames, sanitizeCacheControl, STRIPPABLE_TOOL_FIELDS, stripToolField, THINKING_BINDING_BETA, type Body, type ThinkingFallback } from "./protocol";
 import { normalizeRequest, validateRequest } from "./request";
+import { gptRecallPlacement, placeGptRecall } from "./gpt-recall";
 import { MODEL_PREFIX, RESPONSES_URL } from "../chatgpt/client";
 import { callChatGptUpstream } from "../chatgpt/upstream";
 import { toChatGptRequest } from "../chatgpt/toResponses";
+import { sha256Hex } from "../utils/hash";
 
 const ACCOUNT_RE = /^[a-f0-9]{32}$/i;
 const REST_HOST_RE =
@@ -185,9 +187,30 @@ export function restRefused(status: number, text: string): "model" | "token" | "
   return null;
 }
 
+/**
+ * Whether AI Gateway does not know the model's provider (400 "Invalid provider"). Models Cloudflare sells itself
+ * under an author's name (meta/muse-ember-1.0 and the like) have no provider endpoint and are not on compat; the
+ * AI REST API, which reads that catalog, takes them.
+ */
+export function unknownProvider(status: number, text: string): boolean {
+  return status === 400 && /Invalid provider/i.test(text);
+}
+
+/** The same call on the AI REST API, for a gateway route whose provider AI Gateway does not know; null for others. */
+export function unifiedRoute(route: UpstreamRoute, protocol: Protocol, model: string): UpstreamRoute | null {
+  if (route.auth !== "bearer" && route.auth !== "cf-aig") return null;
+  const match = route.url.match(/^https:\/\/gateway\.ai\.cloudflare\.com\/v1\/([0-9a-f]{32})\/([^/]+)\//i);
+  if (!match || !model.includes("/")) return null;
+  return { url: `${restBase(match[1])}/${PATHS[protocol]}`, model, auth: "rest", gateway: match[2] };
+}
+
+/** Providers AI Gateway answered "Invalid provider" for in this isolate: their calls go to REST from then on. */
+const unknownProviders = new Set<string>();
+const providerOf = (model: string) => model.slice(0, Math.max(0, model.indexOf("/"))).toLowerCase();
+
 /** REST refusals learned in this isolate: the token (all of REST) or one catalog id at a time. */
 const restLearned = { token: false, models: new Set<string>() };
-export function forgetRestRefusals(): void { restLearned.token = false; restLearned.models.clear(); }
+export function forgetRestRefusals(): void { restLearned.token = false; restLearned.models.clear(); unknownProviders.clear(); }
 
 /** The CF token the way the route takes it; whatever another route had set is cleared first. */
 function setRouteAuth(headers: Headers, route: UpstreamRoute, token: string | undefined): void {
@@ -203,8 +226,10 @@ function setRouteAuth(headers: Headers, route: UpstreamRoute, token: string | un
 export interface PreparedRequest { route: UpstreamRoute; headers: Headers; body: Body; removed: string[];
   /** The model name as the caller wrote it; the route may have trimmed a prefix off `body.model`. */
   requestedModel: string;
-  /** Set when auto guessed adaptive thinking; holds the client's own anthropic-beta for the fallback. */
-  guessedThinking?: { beta: string | null };
+  /** Authenticated identity scope for ChatGPT cache affinity; no caller credentials are included. */
+  chatgptScope?: string;
+  /** Client thinking and beta header before the automatic binding policy. */
+  thinkingFallback?: ThinkingFallback;
 }
 export function prepareGatewayRequest(env: Env, config: GatewayConfig, identity: Identity,
   protocol: Protocol, original: Request, body: Body): PreparedRequest {
@@ -213,7 +238,8 @@ export function prepareGatewayRequest(env: Env, config: GatewayConfig, identity:
   if (!chatgpt && !token) throw new Error("Missing Worker secret CLOUDFLARE_API_TOKEN");
   const planned = chatgpt ?? routeFor(resolveUpstream(env, config), protocol, body.model);
   // Once REST has turned the token or this model down in this isolate, go straight to the provider endpoint.
-  const route = planned.fallback && (restLearned.token || restLearned.models.has(planned.model)) ? planned.fallback : planned;
+  const known = planned.fallback && (restLearned.token || restLearned.models.has(planned.model)) ? planned.fallback : planned;
+  const route = unknownProviders.has(providerOf(body.model)) ? unifiedRoute(known, protocol, body.model) ?? known : known;
   const headers = new Headers({
     "content-type": "application/json",
     accept: body.stream ? "text/event-stream" : "application/json"
@@ -229,18 +255,26 @@ export function prepareGatewayRequest(env: Env, config: GatewayConfig, identity:
   const normalized = normalizeRequest(body, protocol);
   const out = normalized.body;
   out.model = route.model;
-  const clientBeta = headers.get("anthropic-beta");
-  // The thinking-binding policy is Anthropic-line plumbing; a ChatGPT answer has no Anthropic signature to bind.
-  const guessed = !chatgpt && isMainModel(identity, body.model) &&
-    applyThinkingPolicy(out, identity, protocol, headers, nativeAnthropic(route));
+  const autoBinding = !refusedThinkingBinding.has(thinkingBindingKey(route)) &&
+    (nativeAnthropic(route) || /claude/i.test(route.model) || /claude/i.test(body.model));
+  const thinkingFallback = !chatgpt && isMainModel(identity, body.model)
+    ? applyThinkingPolicy(out, identity, protocol, headers, autoBinding)
+    : undefined;
   validateRequest(out, protocol, headers);
   sanitizeCacheControl(out, protocol);
   validateRequest(out, protocol, headers);
   // A request ChatGPT plan usage cannot take is the caller's 400, found before recall or recording spends anything.
   if (chatgpt) toChatGptRequest(out, protocol, route.model);
   return { route, headers, body: out, removed: normalized.removed, requestedModel: body.model,
-    ...(guessed ? { guessedThinking: { beta: clientBeta } } : {}) };
+    ...(chatgpt ? { chatgptScope: JSON.stringify([identityNamespace(identity), identity.slug]) } : {}),
+    ...(thinkingFallback ? { thinkingFallback } : {}) };
 }
+// Isolate-scope learned refusal: a Claude line that does not take Anthropic's thinking-binding
+// controls (Vertex, some relays) answers 400 once; later requests on that route and model are sent
+// with the client's own thinking settings instead of failing first and retrying every time.
+export const refusedThinkingBinding = new Set<string>();
+const thinkingBindingKey = (route: UpstreamRoute) => `${route.url}\n${route.model}`;
+
 // Isolate-scope learned capability: Vertex-backed and relay lines answer 400
 // "unrecognizedProperty=<field>" to tool-definition fields they do not know
 // (cache_control, eager_input_streaming). Once per isolate per route, the refused
@@ -269,14 +303,23 @@ function preStrippedToolFields(env: Env): string[] {
 }
 
 export async function callGatewayUpstream(env: Env, protocol: Protocol, original: Request,
-  prepared: PreparedRequest, body: Body, ctx?: ExecutionContext): Promise<Response> {
+  prepared: PreparedRequest, payload: Body, ctx?: ExecutionContext, recall = ""): Promise<Response> {
   let { route } = prepared;
   const { headers } = prepared;
-  // Check the actual wire payload, including the gateway's own modifications.
+  let body = payload;
+  if (recall && route.auth !== "chatgpt") {
+    const placement = gptRecallPlacement(prepared.requestedModel, protocol, /^https:\/\/openrouter\.ai\//i.test(route.url));
+    body = placement ? placeGptRecall(payload, protocol, placement, recall) : appendMemory(payload, protocol, recall);
+  }
   validateRequest(body, protocol, headers);
   if (route.auth === "chatgpt") {
+    // Codex uses a stable session-id header together with the body cache key.
+    // Scope caller hints to the authenticated identity; never forward arbitrary headers.
+    const hint = original.headers.get("x-aelios-session-id") || original.headers.get("session-id") || body.prompt_cache_key;
+    const sessionId = prepared.chatgptScope && typeof hint === "string" && hint.trim()
+      ? await sha256Hex(JSON.stringify([prepared.chatgptScope, hint])) : undefined;
     return callChatGptUpstream(env, protocol, original.signal,
-      { model: route.model, requestedModel: prepared.requestedModel, removed: prepared.removed }, body,
+      { model: route.model, requestedModel: prepared.requestedModel, removed: prepared.removed, sessionId, recall }, body,
       ctx ? promise => ctx.waitUntil(promise) : undefined);
   }
   const learned = rejectedToolFields.get(route.url);
@@ -301,6 +344,16 @@ export async function callGatewayUpstream(env: Env, protocol: Protocol, original
       response = await send();
     }
   }
+  // AI Gateway does not know the provider: a model Cloudflare sells itself, which only the AI REST API serves.
+  const unified = response.status === 400 ? unifiedRoute(route, protocol, prepared.requestedModel) : null;
+  if (unified && unknownProvider(response.status, await response.clone().text().catch(() => ""))) {
+    unknownProviders.add(providerOf(prepared.requestedModel));
+    console.warn("AI Gateway does not know this provider; using the AI REST API", { model: prepared.requestedModel });
+    route = unified;
+    setRouteAuth(headers, route, env.CLOUDFLARE_API_TOKEN);
+    body.model = route.model;
+    response = await send();
+  }
   // A relay names one unknown field per 400, and a client can send several at once
   // (eager_input_streaming on every tool, cache_control on the last one). Learn in a
   // bounded loop so first contact costs at most one round per strippable field.
@@ -318,16 +371,18 @@ export async function callGatewayUpstream(env: Env, protocol: Protocol, original
     console.log("gateway learned upstream rejects tool fields", { url: route.url, fields: refused });
     response = await send();
   }
-  // Signed history made auto guess the model thinks by default. A model that refuses the guess
-  // (haiku-4-5 has no adaptive, e.g. after switching models mid-chat) gets what the client sent.
-  if (response.status === 400 && prepared.guessedThinking) {
+  // Some Claude relays reject the controls, and a model switch can make guessed adaptive thinking invalid.
+  if (response.status === 400 && prepared.thinkingFallback) {
+    const { thinking, beta } = prepared.thinkingFallback;
     const detail = await response.clone().text().catch(() => "");
-    if (/thinking/i.test(detail)) {
-      delete body.thinking;
-      const { beta } = prepared.guessedThinking;
+    const refusedBinding = /\b(?:block_binding|prefix_mismatch_behavior)\b/i.test(detail) || detail.includes(THINKING_BINDING_BETA);
+    if (refusedBinding) refusedThinkingBinding.add(thinkingBindingKey(route));
+    if (refusedBinding || thinking === undefined && /thinking/i.test(detail)) {
+      if (thinking === undefined) delete body.thinking;
+      else body.thinking = thinking;
       if (beta) headers.set("anthropic-beta", beta);
       else headers.delete("anthropic-beta");
-      console.log("gateway upstream refused guessed thinking; resending as the client sent it", { url: route.url });
+      console.log("gateway upstream refused automatic thinking settings; retrying with client settings", { url: route.url });
       response = await send();
     }
   }

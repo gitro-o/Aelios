@@ -1,26 +1,32 @@
 // 候选队列自动评审 (母帖 CANDIDATE_JUDGE)
 // 抽取器把低置信度候选塞进 memory_candidates，默认等人工在后台点 approve/discard。
-// 自动审只有 clef 一条路 (CLEF_AUTO_REVIEW，默认开)：每条候选问 Cloudflare 的 clef 几道是非题，
-// 只分记住/放下，不留给人工，见 clefJudge.ts；审核页「这周自动定下的」能逐条撤回。
+// 自动审只有 clef 一条路 (CLEF_AUTO_REVIEW，默认开)：已知操作判断证据，陌生操作同时判动作。
+// 审核页「本周自动处理」能撤回记忆变更。
 // 关掉 clef 后候选全部留着：人工在后台批，或者让助手自己用 MCP 的 memory_candidates / memory_review 审。
 // Dream 抽完候选后由 cron / 手动入口跑一轮。
 
 import { getMessagesByIds } from "../db/messages";
+import { candidateApprovalWrite, settlePendingCandidate } from "../db/v2/candidateReview";
 import {
   archiveMemory,
   checkMemoryRestorable,
   IMPORT_CANDIDATE_SOURCES,
-  getActiveMemoryByFactKey,
+  getMemoryCandidateById,
   listMemoryCandidates,
   restoreMemory,
-  supersedeMemory,
   updateMemoryCandidateStatus,
-  upsertMemoryByFactKey,
   type MemoryCandidateRow
 } from "../db/v2";
-import type { Env, MessageRecord } from "../types";
-import { askClef, buildClefInput, CLEF_JUDGE_NAME, CLEF_MODEL, isClefReviewOn } from "./clefJudge";
-import { createVectorMemory } from "./vectorStore";
+import { DREAM_MONTHLY_REVIEW_SOURCE, isExplicitMemory, parseOrigin, UNCLASSIFIED_DREAM_SOURCE } from "./provenance";
+import type { Env, MemoryRecord, MessageRecord } from "../types";
+import { askClef, buildClefInput, CLEF_JUDGE_NAME, CLEF_MODEL, CLEF_REVIEW_TIMEOUT_MS, isClefReviewOn } from "./clefJudge";
+import { approveCandidate, loadCandidateTarget } from "./candidateApproval";
+import { isScopedDecisionRecord } from "./currentState/store";
+import { reviewDreamOperation } from "./operationReview";
+import { isDecisionDayComplete, reviewDailyDecision } from "./dream/dailyDecisionReview";
+import { withDreamModelDeadline } from "./dream/modelCall";
+import { readDreamTimeZone } from "./dreamEnv";
+import { formatDateLabel } from "../utils/time";
 import { loadSpeakersForNamespace, type DreamSpeakers } from "./speakers";
 
 // listMemoryCandidates 本身按 confidence ASC 排序，正好是"先看最没把握的"，直接复用，
@@ -41,7 +47,7 @@ export interface JudgeRunResult {
   failed: number;
   model?: string;
   judgedBy?: string;
-  reason?: "clef_off" | "no_candidates";
+  reason?: "clef_off" | "no_candidates" | "time_budget";
 }
 
 function readPositiveInt(value: unknown, fallback: number, max: number): number {
@@ -87,16 +93,7 @@ export function decideClef(kind: JudgeKind, result: JudgeModelResult): "approve"
 
 /** 更新和归档提案碰到的那条已有记忆；clef 审更新时附上它，MCP 列候选时也给助手看。 */
 export async function loadOldMemoryForCandidate(env: Env, namespace: string, candidate: MemoryCandidateRow): Promise<string | null> {
-  const kind = judgeKindFor(candidate.source);
-  if (kind === "add") return null;
-  const factKey = candidate.fact_key?.trim();
-  const target = candidate.target_memory_id
-    ? await env.DB.prepare("SELECT content FROM memories WHERE namespace = ? AND id = ?")
-        .bind(namespace, candidate.target_memory_id)
-        .first<{ content: string }>()
-    : kind === "update" && factKey
-      ? await getActiveMemoryByFactKey(env.DB, { namespace, factKey })
-      : null;
+  const target = await loadCandidateTarget(env, { ...candidate, namespace });
   return target?.content ?? null;
 }
 
@@ -105,103 +102,24 @@ async function callClef(
   namespace: string,
   candidate: MemoryCandidateRow,
   messages: MessageRecord[],
-  speakers: DreamSpeakers | null
+  speakers: DreamSpeakers | null,
+  target: MemoryRecord | null
 ): Promise<JudgeModelResult | null> {
   const kind = judgeKindFor(candidate.source);
-  const oldMemory = kind === "update" ? await loadOldMemoryForCandidate(env, namespace, candidate) : null;
+  const oldMemory = kind === "update" ? target?.content ?? await loadOldMemoryForCandidate(env, namespace, candidate) : null;
   try {
-    return await askClef(env, buildClefInput(kind, candidate, messages, speakers, oldMemory), kind);
+    const input = buildClefInput(kind, candidate, messages, speakers, oldMemory);
+    return await withDreamModelDeadline((signal) => askClef(env, input, kind, signal), CLEF_REVIEW_TIMEOUT_MS);
   } catch (error) {
     console.error("candidate judge: clef call failed", { id: candidate.id, error });
     return null;
   }
 }
 
-// approve 保留 supersede 历史：有明确 target 就更新该记忆；否则有 fact_key 先查 active 同 key，
-// 有就 supersede，没有就 upsert；两者都没有才直接建条目。自动批量决策与人工审核使用同一目标语义。
-export async function approveCandidate(
-  env: Env,
-  namespace: string,
-  candidate: MemoryCandidateRow,
-  tags: string[],
-  sourceMessageIds: string[],
-  source = "judge"
-): Promise<string> {
-  if (candidate.source === "dream_delete" && candidate.target_memory_id) {
-    const archived = await archiveMemory(env, { namespace, id: candidate.target_memory_id });
-    if (!archived) throw new Error("target memory not found");
-    return candidate.target_memory_id;
-  }
-
-  const factKey = candidate.fact_key?.trim() || null;
-
-  if (candidate.target_memory_id) {
-    const result = await supersedeMemory(env, {
-      namespace,
-      oldId: candidate.target_memory_id,
-      newContent: candidate.content,
-      newType: candidate.type,
-      newFactKey: factKey,
-      importance: candidate.importance,
-      confidence: candidate.confidence,
-      tags,
-      source,
-      sourceMessageIds,
-      reason: "candidate_judge_approve"
-    });
-    return result.newId;
-  }
-
-  if (factKey) {
-    const existing = await getActiveMemoryByFactKey(env.DB, { namespace, factKey });
-    if (existing) {
-      const result = await supersedeMemory(env, {
-        namespace,
-        oldId: existing.id,
-        newContent: candidate.content,
-        newType: candidate.type,
-        newFactKey: factKey,
-        importance: candidate.importance,
-        confidence: candidate.confidence,
-        tags,
-        source,
-        sourceMessageIds,
-        reason: "candidate_judge_approve"
-      });
-      return result.newId;
-    }
-
-    const result = await upsertMemoryByFactKey(env, {
-      namespace,
-      factKey,
-      content: candidate.content,
-      type: candidate.type,
-      importance: candidate.importance,
-      confidence: candidate.confidence,
-      tags,
-      source,
-      sourceMessageIds
-    });
-    return result.id;
-  }
-
-  const created = await createVectorMemory(env, {
-    namespace,
-    type: candidate.type,
-    content: candidate.content,
-    importance: candidate.importance,
-    confidence: candidate.confidence,
-    tags,
-    source,
-    sourceMessageIds
-  });
-  return created.id;
-}
-
 export async function runCandidateJudge(
   env: Env,
   namespace: string,
-  options: { limit?: number } = {}
+  options: { limit?: number; deadlineAt?: number } = {}
 ): Promise<JudgeRunResult> {
   if (!isClefReviewOn(env)) {
     return { ran: false, judged: 0, approved: 0, discarded: 0, kept: 0, failed: 0, reason: "clef_off" };
@@ -209,13 +127,17 @@ export async function runCandidateJudge(
   const model = CLEF_MODEL;
   const judgedBy = CLEF_JUDGE_NAME;
   const limit = readPositiveInt(options.limit ?? env.JUDGE_MAX_CANDIDATES, CLEF_DEFAULT_MAX_CANDIDATES, MAX_CANDIDATES_CAP);
+  const timeZone = readDreamTimeZone(env);
+  const today = formatDateLabel(new Date(), timeZone);
+  const settledDays = new Map<string, boolean>();
 
   // 导入的候选等本人在审核页点，自动审不碰 (也找不到 messages 里的原文，会被一律判没依据)。
   const candidates = await listMemoryCandidates(env.DB, {
     namespace,
     status: "pending",
     limit,
-    excludeSources: IMPORT_CANDIDATE_SOURCES
+    dailyDecisionsBefore: today,
+    excludeSources: [...IMPORT_CANDIDATE_SOURCES, DREAM_MONTHLY_REVIEW_SOURCE]
   });
   if (candidates.length === 0) {
     return { ran: true, judged: 0, approved: 0, discarded: 0, kept: 0, failed: 0, model, judgedBy, reason: "no_candidates" };
@@ -228,8 +150,13 @@ export async function runCandidateJudge(
   let discarded = 0;
   let kept = 0;
   let failed = 0;
+  let reason: JudgeRunResult["reason"];
 
   for (const candidate of candidates) {
+    if (options.deadlineAt !== undefined && Date.now() + CLEF_REVIEW_TIMEOUT_MS >= options.deadlineAt) {
+      reason = "time_budget";
+      break;
+    }
     // zone_full 候选不是质量问题，是区满了被挡下来的——judge 打分再高也不能替它绕过
     // 每区硬上限，自动 approve 会把刚设的闸拆掉。留给人工或 dream 合并腾位后再处理。
     if (candidate.source === "zone_full") {
@@ -237,11 +164,46 @@ export async function runCandidateJudge(
       continue;
     }
     try {
+      const origin = candidate.type === "decision" ? parseOrigin(candidate.provenance) : undefined;
+      const daily = origin?.daily_decision;
+      if (daily) {
+        let complete = settledDays.get(daily.date);
+        if (complete === undefined) {
+          complete = daily.date < today && await isDecisionDayComplete(env.DB, namespace, daily.date, timeZone);
+          settledDays.set(daily.date, complete);
+        }
+        if (!complete) {
+          kept++;
+          continue;
+        }
+      }
+      const needsTarget = judgeKindFor(candidate.source) !== "add";
+      const target = needsTarget ? await loadCandidateTarget(env, candidate) : null;
+      if (needsTarget && (!target || target.status !== "active" || target.pinned ||
+        isExplicitMemory(target) || isScopedDecisionRecord(target))) {
+        kept++;
+        continue;
+      }
       const sourceMessageIds = parseJsonArray(candidate.source_message_ids);
-      const tags = parseJsonArray(candidate.tags);
+      const tags = candidate.tags === null ? undefined : parseJsonArray(candidate.tags);
       const messages = sourceMessageIds.length > 0
         ? await getMessagesByIds(env.DB, { namespace, ids: sourceMessageIds })
         : [];
+
+      if (daily || candidate.source === UNCLASSIFIED_DREAM_SOURCE) {
+        const result = daily ? await reviewDailyDecision(env, candidate, {
+          decision: daily, operation: origin.proposed_operation, messages, sourceIds: sourceMessageIds,
+          speakers, judgePrefix: judgeNotePrefix(judgedBy)
+        }) : await reviewDreamOperation(env, candidate, {
+          messages, sourceIds: sourceMessageIds, tags, speakers, judgePrefix: judgeNotePrefix(judgedBy)
+        });
+        if (result === "approved") approved += 1;
+        if (result === "discarded") discarded += 1;
+        if (result === "kept") kept += 1;
+        if (result === "failed") failed += 1;
+        if (result === "approved" || result === "discarded") judged += 1;
+        continue;
+      }
 
       let judgeResult: JudgeModelResult;
       if (messages.length === 0) {
@@ -254,7 +216,7 @@ export async function runCandidateJudge(
           reason: "没有可核对的原始消息，无法确认是否有据"
         };
       } else {
-        const modelResult = await callClef(env, namespace, candidate, messages, speakers);
+        const modelResult = await callClef(env, namespace, candidate, messages, speakers, target);
         if (!modelResult) {
           failed += 1;
           console.error("candidate judge: clef failed or returned no answers", { namespace, id: candidate.id });
@@ -268,23 +230,15 @@ export async function runCandidateJudge(
       const decisionNote = `${judgeNotePrefix(judgedBy)}${judgeResult.reason}`;
 
       if (decision === "approve") {
-        const memoryId = await approveCandidate(env, namespace, candidate, tags, sourceMessageIds);
-        await updateMemoryCandidateStatus(env.DB, {
-          namespace,
-          id: candidate.id,
-          status: "approved",
-          targetMemoryId: memoryId,
-          decisionNote
+        const write = candidateApprovalWrite(env.DB, candidate, { source: candidate.source, note: decisionNote, target });
+        await approveCandidate(env, namespace, candidate, tags, sourceMessageIds, "judge", write, {
+          evidence: messages, deadlineAt: options.deadlineAt, replaces: target?.id
         });
         approved += 1;
       } else {
-        await updateMemoryCandidateStatus(env.DB, {
-          namespace,
-          id: candidate.id,
-          status: "discarded",
-          decisionNote
-        });
-        discarded += 1;
+        const settled = await settlePendingCandidate(env.DB, candidate, { status: "discarded", note: decisionNote }).run();
+        if (settled.meta.changes) discarded += 1;
+        else kept += 1;
       }
     } catch (error) {
       failed += 1;
@@ -292,7 +246,7 @@ export async function runCandidateJudge(
     }
   }
 
-  return { ran: true, judged, approved, discarded, kept, failed, model, judgedBy };
+  return { ran: true, judged, approved, discarded, kept, failed, model, judgedBy, ...(reason ? { reason } : {}) };
 }
 
 // decision_note 前缀：`judge[名字]: ` 是 clef 或助手用 MCP 自己审的，`judge: ` 是以前的代审，
@@ -314,10 +268,11 @@ export interface JudgeNote {
 export function parseJudgeNote(note: string | null | undefined): JudgeNote | null {
   const text = note ?? "";
   const undone = text.startsWith("undo: ");
-  const body = undone ? text.slice("undo: ".length) : text;
+  const reused = text.startsWith("reused: ");
+  const body = undone ? text.slice("undo: ".length) : reused ? text.slice("reused: ".length) : text;
   const self = body.match(SELF_NOTE);
-  if (self) return { judgedBy: self[1], reason: body.slice(self[0].length), undone, undoable: !undone };
-  if (body.startsWith("judge: ")) return { judgedBy: null, reason: body.slice("judge: ".length), undone, undoable: !undone };
+  if (self) return { judgedBy: self[1], reason: body.slice(self[0].length), undone, undoable: !undone && !reused };
+  if (body.startsWith("judge: ")) return { judgedBy: null, reason: body.slice("judge: ".length), undone, undoable: !undone && !reused };
   return null;
 }
 
@@ -335,7 +290,8 @@ export async function undoJudgeDecision(
   candidate: MemoryCandidateRow
 ): Promise<UndoJudgeResult> {
   const note = parseJudgeNote(candidate.decision_note);
-  if (!note || !note.undoable) {
+  if (!note || !note.undoable || candidate.source === UNCLASSIFIED_DREAM_SOURCE ||
+    (candidate.status === "discarded" && parseOrigin(candidate.provenance)?.daily_decision)) {
     return { ok: false, httpStatus: 409, error: "只有还没撤回过的自动审核决定能撤回" };
   }
   const decisionNote = `undo: ${candidate.decision_note}`;
@@ -353,7 +309,7 @@ export async function undoJudgeDecision(
       env,
       namespace,
       candidate,
-      parseJsonArray(candidate.tags),
+      candidate.tags === null ? undefined : parseJsonArray(candidate.tags),
       parseJsonArray(candidate.source_message_ids),
       "review"
     );

@@ -10,25 +10,35 @@ import {
   markMemoriesUnderReview,
   listDuplicateFactKeyGroups
 } from "../db/v2";
-import { fetchMemoriesByIds } from "../db/memories";
+import { fetchMemoriesByIds, fetchMemoriesWithLifecycleByIds } from "../db/memories";
+import { hasElapsedValidity } from "./search";
 import { callOpenAICompat } from "../proxy/openaiAdapter";
 import type { Env, MemoryRelType, MemoryRelationRow, OpenAIChatRequest, OpenAIChatResponse } from "../types";
 import { createEmbedding } from "./embedding";
 import { isRecallableMemory } from "./search";
+import { DEFAULT_DREAM_MODEL, dreamOutputLimit } from "./dreamEnv";
 
 const RELATION_JUDGE_LIMIT = 200;
 const NEIGHBOR_TOP_K = 8;
 const SAFE_REL_TYPES = new Set<MemoryRelType>(["same_thread", "derived_from", "supports", "supersedes"]);
 
 export function isRelationExpansionEnabled(env: Env): boolean {
-  const raw = (env.RELATION_EXPANSION ?? "off").trim().toLowerCase();
-  return raw === "on" || raw === "true" || raw === "1";
+  // Default on since the recall eval: +5 multi-session cases, no regressions (scripts/eval/recall).
+  const raw = (env.RELATION_EXPANSION ?? "").trim().toLowerCase();
+  if (!raw) return true;
+  return !(raw === "off" || raw === "false" || raw === "0");
 }
 
 // ---------------------------------------------------------------------------
 // Recall 2-hop expansion
 // hop1 score = seed × 0.6 × weight; hop2 = seed × 0.36 × weight
 // contradicts: do not boost ranking; attach contradicted_by markers instead.
+//
+// Only the strongest seeds expand: those whose relevance is within EXPANSION_SEED_RATIO of
+// the best hit, at most EXPANSION_MAX_SEEDS of them. A weak hit is usually noise, and its
+// neighbours are noise twice over (the recall eval showed hops from the 4th/5th hit bringing
+// in unrelated memories). Neighbours inherit a raw score from their seed so the score floor
+// judges them the way it judges the seed.
 // ---------------------------------------------------------------------------
 
 export interface RelationExpansionMeta {
@@ -49,6 +59,19 @@ export interface ExpandableHit {
   kind: "memory" | "longtail";
   relation?: RelationExpansionMeta;
   contradicted_by?: string[];
+  raw_score?: number;
+}
+
+const EXPANSION_SEED_RATIO = 0.8;
+const EXPANSION_MAX_SEEDS = 3;
+
+/** Seeds close enough to the best hit to be worth following. */
+export function expansionSeeds<H extends Pick<ExpandableHit, "id" | "score" | "raw_score">>(seeds: H[]): H[] {
+  const relevance = (hit: H) => hit.raw_score ?? hit.score;
+  const ranked = [...seeds].sort((a, b) => relevance(b) - relevance(a));
+  const best = ranked.length ? relevance(ranked[0]) : 0;
+  if (best <= 0) return [];
+  return ranked.filter((hit) => relevance(hit) >= best * EXPANSION_SEED_RATIO).slice(0, EXPANSION_MAX_SEEDS);
 }
 
 function otherEnd(edge: MemoryRelationRow, id: string): string | null {
@@ -63,6 +86,12 @@ export async function expandRecallByRelations(
     namespace: string;
     seedHits: ExpandableHit[];
     topK: number;
+    /** 调用方只要这几类记忆：邻居也守这个筛选。 */
+    types?: string[];
+    now?: number;
+    includeHistory?: boolean;
+    /** 邻居排序前再调一次分 (recall 用它按有效时间调分、贴标签)。 */
+    scoreNeighbors?: (hits: ExpandableHit[]) => Promise<ExpandableHit[]>;
   }
 ): Promise<ExpandableHit[]> {
   if (!isRelationExpansionEnabled(env)) {
@@ -74,18 +103,27 @@ export async function expandRecallByRelations(
 
   const seedById = new Map(seeds.map((h) => [h.id, h]));
   const seedIds = [...seedById.keys()];
+  // Contradiction markers apply to every seed; only the strong ones expand.
+  const strongSeedIds = new Set(expansionSeeds(seeds).map((h) => h.id));
   const hop1Edges = await listRelationsForIds(env.DB, seedIds);
 
   // hop1 candidates
   type Candidate = {
     id: string;
     score: number;
+    rawScore?: number;
     relation?: RelationExpansionMeta;
     contradictedBy: Set<string>;
   };
   const candidates = new Map<string, Candidate>();
 
-  function bump(id: string, score: number, relation: RelationExpansionMeta | undefined, contradictedBySeed?: string) {
+  function bump(
+    id: string,
+    score: number,
+    relation: RelationExpansionMeta | undefined,
+    contradictedBySeed?: string,
+    rawScore?: number
+  ) {
     if (seedById.has(id)) {
       // seed already present: only attach contradict markers, never change seed score via contradicts
       if (contradictedBySeed) {
@@ -103,10 +141,12 @@ export async function expandRecallByRelations(
     const nextScore = prev ? Math.max(prev.score, score) : score;
     const contradictedBy = prev?.contradictedBy ?? new Set<string>();
     if (contradictedBySeed) contradictedBy.add(contradictedBySeed);
+    const keepPrev = Boolean(prev?.relation) && (prev?.score ?? 0) >= nextScore;
     candidates.set(id, {
       id,
       score: nextScore,
-      relation: prev?.relation && prev.score >= nextScore ? prev.relation : relation,
+      rawScore: keepPrev ? prev?.rawScore : rawScore ?? prev?.rawScore,
+      relation: keepPrev ? prev?.relation : relation,
       contradictedBy
     });
   }
@@ -125,13 +165,14 @@ export async function expandRecallByRelations(
         bump(seedId, seed.score, undefined, neighbor);
         continue;
       }
+      if (!strongSeedIds.has(seedId)) continue;
       const hopScore = seed.score * 0.6 * weight;
       bump(neighbor, hopScore, {
         hop: 1,
         rel_type: edge.rel_type,
         via_id: seedId,
         weight
-      });
+      }, undefined, (seed.raw_score ?? seed.score) * 0.6 * weight);
       hop1NeighborIds.push(neighbor);
     }
   }
@@ -161,7 +202,7 @@ export async function expandRecallByRelations(
           rel_type: edge.rel_type,
           via_id: midId,
           weight
-        });
+        }, undefined, (seed.raw_score ?? seed.score) * 0.36 * weight);
       }
     }
   }
@@ -170,11 +211,15 @@ export async function expandRecallByRelations(
   const needFetch = [...candidates.keys()].filter((id) => !seedById.has(id));
   const fetched =
     needFetch.length > 0
-      ? await fetchMemoriesByIds(env.DB, { namespace: input.namespace, ids: needFetch })
+      ? await fetchMemoriesWithLifecycleByIds(env.DB, { namespace: input.namespace, ids: needFetch })
       : [];
-  const rowById = new Map(fetched.map((r) => [r.id, r]));
+  const rowById = new Map(fetched.filter(({ lifecycle }) => input.includeHistory || !hasElapsedValidity(lifecycle?.valid_until, input.now))
+    .map(({ record }) => [record.id, record]));
 
   const expandedHits: ExpandableHit[] = [];
+
+  const typeAllowed = (type: string | null | undefined) =>
+    !input.types || input.types.length === 0 || (typeof type === "string" && input.types.includes(type));
 
   // Seeds first (preserve score; attach contradict markers if any)
   for (const seed of input.seedHits) {
@@ -183,18 +228,20 @@ export async function expandRecallByRelations(
     expandedHits.push(contradicted_by ? { ...seed, contradicted_by } : { ...seed });
   }
 
+  let neighbors: ExpandableHit[] = [];
   for (const [id, c] of candidates) {
     if (seedById.has(id)) continue;
     if (c.score <= 0 && c.contradictedBy.size === 0) continue;
     // Pure contradict markers without score don't inject as hits
     if (c.score <= 0) continue;
     const row = rowById.get(id);
-    if (!row || !isRecallableMemory(row)) continue;
-    expandedHits.push({
+    if (!row || !isRecallableMemory(row) || !typeAllowed(row.type)) continue;
+    neighbors.push({
       id: row.id,
       content: row.content,
       type: row.type,
       score: c.score,
+      raw_score: c.rawScore,
       source_layer: "memory",
       source: row.source ?? "relation_expansion",
       backed: true,
@@ -203,6 +250,14 @@ export async function expandRecallByRelations(
       contradicted_by: c.contradictedBy.size > 0 ? [...c.contradictedBy] : undefined
     });
   }
+  if (input.scoreNeighbors && neighbors.length > 0) {
+    try {
+      neighbors = await input.scoreNeighbors(neighbors);
+    } catch (error) {
+      console.error("relation neighbor scoring failed; using unadjusted neighbors", error);
+    }
+  }
+  expandedHits.push(...neighbors);
 
   // Merge, sort by score, cap at topK (不得增加注入体积上限)
   expandedHits.sort((a, b) => b.score - a.score);
@@ -222,7 +277,7 @@ export interface RelationBuildStats {
 }
 
 function readDreamModel(env: Env): string {
-  return env.DREAM_MODEL || env.DAILY_DIGEST_MODEL || env.SUMMARY_MODEL || "workers-ai/@cf/openai/gpt-oss-120b";
+  return env.DREAM_MODEL || env.DAILY_DIGEST_MODEL || env.SUMMARY_MODEL || DEFAULT_DREAM_MODEL;
 }
 
 function extractJsonArray(text: string): unknown[] {
@@ -253,14 +308,14 @@ async function judgeRelationsForPair(
   if (input.neighbors.length === 0) return [];
   const model = readDreamModel(env);
   const prompt = [
-    "你是记忆关系判定器。给定一条源记忆和若干邻居记忆，判断是否存在关系。",
-    "只输出 JSON 数组，不要 markdown。每项: {\"dst_id\":\"...\",\"rel_type\":\"...\"}",
-    "rel_type 只允许: supports, contradicts, cause_effect, derived_from, same_thread, supersedes。",
-    "没有关系就输出 []。不要发明 id。",
+    "You are a memory relation classifier. Given a source memory and candidate neighbor memories, identify any meaningful semantic relations.",
+    "Output a JSON array only, with no markdown fences. Each item: {\"dst_id\":\"...\",\"rel_type\":\"...\"}",
+    "Allowed rel_type values: supports, contradicts, cause_effect, derived_from, same_thread, supersedes.",
+    "Output [] if no relation holds. Never invent IDs.",
     "",
-    `源记忆 id=${input.src.id}: ${input.src.content.slice(0, 400)}`,
+    `Source memory id=${input.src.id}: ${input.src.content.slice(0, 400)}`,
     "",
-    "邻居:",
+    "Neighbors:",
     ...input.neighbors.map((n, i) => `${i + 1}. id=${n.id}: ${n.content.slice(0, 300)}`)
   ].join("\n");
 
@@ -270,7 +325,7 @@ async function judgeRelationsForPair(
       { role: "system", content: "Output JSON only." },
       { role: "user", content: prompt }
     ],
-    max_tokens: 600
+    ...dreamOutputLimit(env, model)
   };
 
   try {
@@ -439,9 +494,9 @@ async function judgeSemanticConflict(
 ): Promise<boolean> {
   const model = readDreamModel(env);
   const prompt = [
-    "你是记忆冲突审核器。判断两条记忆是否语义矛盾（不能同时为真）。",
-    "高相似或同主题不等于冲突；只有事实对立才算 contradicts。",
-    '只输出 JSON 对象，不要 markdown：{"contradicts": true} 或 {"contradicts": false}',
+    "You are a memory conflict verifier. Judge whether two memories semantically contradict each other (cannot both be true at the same time).",
+    "High similarity or shared topic is not a conflict; only factual opposition counts as contradicts.",
+    'Output a JSON object only, with no markdown fences: {"contradicts": true} or {"contradicts": false}',
     "",
     `A id=${left.id}: ${left.content.slice(0, 400)}`,
     `B id=${right.id}: ${right.content.slice(0, 400)}`
@@ -453,7 +508,7 @@ async function judgeSemanticConflict(
       { role: "system", content: "Output JSON only." },
       { role: "user", content: prompt }
     ],
-    max_tokens: 80
+    ...dreamOutputLimit(env, model)
   };
 
   try {

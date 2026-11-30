@@ -28,7 +28,21 @@ const digestSource = [
   ...dreamPhaseFiles.map((name) => readFileSync(join(dreamDir, name), "utf8"))
 ].join("\n");
 const recallSource = readFileSync(resolve(root, "src/memory/v2/recall.ts"), "utf8");
-const mcpSource = readFileSync(resolve(root, "src/api/mcp.ts"), "utf8");
+function readTsTree(entryFile, dirPath) {
+  const parts = existsSync(entryFile) ? [readFileSync(entryFile, "utf8")] : [];
+  if (existsSync(dirPath)) {
+    const walk = (dir) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.name.endsWith(".ts")) parts.push(readFileSync(full, "utf8"));
+      }
+    };
+    walk(dirPath);
+  }
+  return parts.join("\n");
+}
+const mcpSource = readTsTree(resolve(root, "src/api/mcp.ts"), resolve(root, "src/api/mcp"));
 const dreamExtractSource = readFileSync(resolve(root, "src/memory/dreamExtract.ts"), "utf8");
 const indexSource = readFileSync(resolve(root, "src/index.ts"), "utf8");
 const wranglerSource = readFileSync(resolve(root, "wrangler.toml"), "utf8");
@@ -41,11 +55,11 @@ const dbV2Source =
   dbV2DomainFiles.length > 0
     ? dbV2DomainFiles.map((name) => readFileSync(join(dbV2Dir, name), "utf8")).join("\n")
     : readFileSync(resolve(root, "src/db/v2.ts"), "utf8");
-const memoriesApiSource = readFileSync(resolve(root, "src/api/memories.ts"), "utf8");
+const memoriesApiSource = readTsTree(resolve(root, "src/api/memories.ts"), resolve(root, "src/api/memories"));
 // admin.ts may be a barrel; UI template contracts live in admin/ui.ts when split.
 const adminUiPath = resolve(root, "src/api/admin/ui.ts");
 const adminSource = existsSync(adminUiPath)
-  ? readFileSync(adminUiPath, "utf8")
+  ? readTsTree(adminUiPath, resolve(root, "src/api/admin/ui"))
   : readFileSync(resolve(root, "src/api/admin.ts"), "utf8");
 const candidateJudgeSource = readFileSync(resolve(root, "src/memory/candidateJudge.ts"), "utf8");
 
@@ -72,7 +86,7 @@ assert.match(source, /await env\.DB\.batch\(\[memoryInsert, lifecycleInsert\]\);
 assert.match(source, /UPDATE memories SET\s+type = \?, content = \?, summary = \?, importance = \?, confidence = \?, status = \?,/s);
 assert.match(source, /UPDATE memories SET status = 'deleted', updated_at = \? WHERE namespace = \? AND id = \?/);
 
-const d1Insert = indexOfOrThrow(createBody, "await insertMemoryRecord(env, record);");
+const d1Insert = indexOfOrThrow(createBody, "await insertMemoryRecord(env, record, approval");
 const vectorUpsert = indexOfOrThrow(createBody, "await requireVectorize(env).upsert");
 assert.ok(d1Insert < vectorUpsert, "createVectorMemory must write D1 before Vectorize");
 
@@ -110,7 +124,7 @@ assert.match(searchSource, /\)\.slice\(0, input\.topK\);/);
 
 assert.match(digestSource, /createMemoryCandidate\(env\.DB, \{/);
 assert.match(digestSource, /source: "dream_extract"/);
-assert.match(digestSource, /findSimilarActiveMemory/);
+assert.doesNotMatch(digestSource, /findSimilarActiveMemory/);
 assert.match(digestSource, /async function selectDreamMemoryContext/);
 assert.match(digestSource, /existingMemories = await selectDreamMemoryContext\(env, \{/);
 assert.match(digestSource, /const results = await searchMemories\(env, \{/);
@@ -140,7 +154,7 @@ assert.match(indexSource, /handleDiaryApi\(request, env\)/);
 assert.doesNotMatch(indexSource, /runMemoryExtractionBatches/);
 assert.match(indexSource, /url\.pathname\.startsWith\("\/v1\/longtail\/"\)/);
 assert.match(indexSource, /handleLongtailApi\(request, env\)/);
-assert.match(dreamExtractSource, /const DEFAULT_WORKERS_AI_DREAM_MODEL = "workers-ai\/@cf\/openai\/gpt-oss-120b"/);
+assert.match(dreamExtractSource, /import \{ DEFAULT_DREAM_MODEL, dreamOutputLimit, readDreamTimeZoneFromEnv \} from "\.\/dreamEnv";/);
 assert.match(dreamExtractSource, /export function buildDreamExtractPrompt/);
 assert.match(dreamExtractSource, /export async function extractDreamMemoriesFromMessages/);
 assert.match(digestSource, /source: "dream_extract"/);
@@ -158,7 +172,7 @@ assert.match(recallSource, /const rowById = new Map\(rows\.map\(\(row\) => \[row
 assert.match(recallSource, /function candidateLongtailIds/);
 assert.match(memoriesApiSource, /export async function handleLongtailApi/);
 assert.match(memoriesApiSource, /const result = await deleteLongtail\(env, \{ namespace, id \}\);/);
-assert.match(memoriesApiSource, /import \{ deleteVectorMemory \} from "\.\.\/memory\/vectorStore";/);
+assert.match(memoriesApiSource, /import \{[^}]*\bdeleteVectorMemory\b[^}]*\} from "(?:\.\.\/)+memory\/vectorStore";/);
 assert.match(memoriesApiSource, /source: "legacy_vectorize"/);
 assert.match(adminSource, /\/v1\/longtail\/' \+ encodeURIComponent\(item\.id\)/);
 assert.match(adminSource, /worldSelection: \{\}/);
@@ -180,20 +194,20 @@ assert.match(adminSource, /await crypto\.subtle\.digest\('SHA-1', data\)/);
 // Types are enforced at the write boundary — no free-form types allowed.
 assert.match(dreamExtractSource, /import \{ clampMemoryType \} from "\.\/canonicalTypes"/);
 assert.match(dreamExtractSource, /type: clampMemoryType\(readString\(raw\.type\)\)/);
-assert.match(dreamExtractSource, /type 只能从这 8 个里选/);
+assert.match(dreamExtractSource, /type must be one of these 8 values only/);
 assert.match(dbV2Source, /import \{ clampMemoryType \} from "(?:\.\.\/)+memory\/canonicalTypes"/);
 assert.match(dbV2Source, /clampMemoryType\(input\.type, "note"\)/);
 // memories.ts writes through storedMemoryType: the eight, plus world_fact only where a caller asks for it.
 assert.match(dbV2Source, /storedMemoryType\(input\.type, "fact", input\.allowWorldFact\)/);
-assert.match(dbV2Source, /storedMemoryType\(input\.newType, "fact", input\.allowWorldFact\)/);
+assert.match(dbV2Source, /storedMemoryType\(input\.newType \?\? old\?\.type, "fact", input\.allowWorldFact \|\|/);
 assert.match(source, /import \{ clampMemoryType \} from "\.\/canonicalTypes"/);
 assert.match(source, /type: clampMemoryType\(input\.type, "note"\),/);
 assert.match(memoriesApiSource, /clampMemoryType\(readString\(body\.type\), "note"\)/);
-assert.match(memoriesApiSource, /clampMemoryType\(readString\(body\.type\) \|\| candidate\.type, "note"\)/);
-assert.match(digestSource, /memories_to_update 里的 type 只能从这 8 个里选/);
+assert.match(memoriesApiSource, /suppliedType !== candidate\.type \? clampMemoryType\(suppliedType, "note"\) : candidate\.type/);
+assert.match(digestSource, /memories_to_update type must be one of/);
 assert.doesNotMatch(dreamExtractSource, /type: "project"/);
 assert.doesNotMatch(dbV2Source, /input\.newType \?\? "world_fact"/);
-assert.match(digestSource, /memories_to_add 默认给空数组/);
+assert.match(digestSource, /keep memories_to_add as \[\] by default/);
 assert.doesNotMatch(digestSource, /for \(const memory of digest\.memories_to_add \?\? \[\]\) \{\s+const factKey/s);
 assert.doesNotMatch(digestSource, /added \+= 0/);
 assert.match(candidateJudgeSource, /export function decideClef/);

@@ -1,10 +1,16 @@
+import { groundCandidate } from "../grounding";
+import { DECISION_FORMAT, extractDecisionFallback } from "../currentState/extract";
+import { isExplicitDecisionText } from "../currentState/decisionCues";
+import { isCurrentStateEnabled } from "../currentState/projection";
 import type { Env, MemoryApiRecord, MessageRecord, OpenAIChatRequest } from "../../types";
 import { callDreamModelJson, DreamModelTimeoutError } from "./modelCall";
 import { extractJsonObject } from "../../utils/parse";
 import { CHAT_MATERIAL_RULES } from "../chatMaterial";
 import { extractDreamMemoriesFromMessages } from "../dreamExtract";
-import { readDreamMaxTokens, readDreamModel } from "../dreamEnv";
+import { dreamOutputLimit, readDreamModel } from "../dreamEnv";
 import type { ExtractedMemory } from "../extract";
+import { listPendingDecisionScopes } from "./dailyDecisions";
+import { nameOnlyRule } from "../speakers";
 import { loadConfig, speakersForNamespace, type DreamSpeakers } from "../../gateway/config";
 import {
   type DailyDigestResult,
@@ -34,73 +40,81 @@ export function buildDigestPrompt(input: {
   existingMemories: MemoryApiRecord[];
   hasMore: boolean;
   speakers?: DreamSpeakers | null;
+  scopedDecisions?: boolean;
 }): string {
   const speakers = input.speakers ?? null;
   const speakerRule = speakers
-    ? `- 站在第三人称写。关于用户用「${speakers.userName}……」；关于助手承诺用「${speakers.assistantName}需要……」。禁止出现 user、用户、assistant、助手，也不要用「你」「我」代替这两人。transcript 已用这两个名字标注角色。`
-    : "- 站在“我=助手”的视角写。关于用户，用“你……”；关于助手承诺，用“我需要……”。";
+    ? `- Write in third person using "${speakers.userName}" for the user and "${speakers.assistantName}" for the assistant (e.g. "${speakers.assistantName} should..."). ${nameOnlyRule(speakers)} The transcript labels turns with these names.`
+    : "- Write from the assistant's perspective: use second person for the user and first person for the assistant's commitments.";
   return [
-    "你是 Aelios 的 nightly dream 记忆整理器。你的任务不是简单总结，而是在用户休息时整理长期记忆。",
-    "你会读取旧长期记忆和当天聊天 transcript，产出一份更干净、更一致、更有用的 memory store 整理计划。",
-    "只输出 JSON，不要 markdown，不要解释，不要输出思考过程。",
+    "You are Aelios's nightly Dream memory organizer. While the user rests, you review existing long-term memories alongside today's transcript and produce a cleaner, more accurate, more consistent memory consolidation plan.",
+    "Write all human-facing fields (title, summary, sections, updated memory content) strictly in the user's own language, determined only from the user's messages (ignore assistant replies; if the user mixes languages, use the language the user uses most).",
+    "Prioritize factual accuracy and specificity: base every updated memory strictly on what was actually said, and never add emotions, details, or interpretations absent from the transcript.",
+    "Output valid JSON only, with no markdown fences, no commentary, and no reasoning.",
     "",
-    "Dream 目标：",
-    "- 合并重复记忆，避免同一事实以多个版本长期存在。",
-    "- 发现过时、被新信息否定、互相矛盾的旧记忆，并提出更新或删除建议（全部进入审核队列）。",
-    "- 检查当天夜间抽取候选和旧记忆之间是否重复、过时或冲突。",
-    "- 形成简洁的昨日日志，而不是保存流水账。",
+    "List only actually cited raw message IDs in source_message_ids; leave it empty when none are cited.",
+    "Dream goals:",
+    "- Consolidate duplicate memories so the same fact does not linger in multiple versions.",
+    "- Spot outdated, contradicted, or superseded memories and propose updates or archival (all changes enter the review queue).",
+    "- Check for overlaps or conflicts between today's conversation and existing memories.",
+    "- Draft a concise, human-toned daily digest rather than a dry play-by-play log.",
     "",
-    "窗口：",
-    `- 你只能处理 ${input.dateLabel} 这一天窗口内的聊天。窗口是 ${input.startIso} 到 ${input.endIso}。`,
-    input.hasMore ? "- 这是当天的一批聊天，不是完整一天；只整理这一批里明确出现的信息。" : "- 这是当天最后一批或完整批次。",
+    "Window:",
+    `- Process only the conversation window for ${input.dateLabel} (${input.startIso} to ${input.endIso}).`,
+    input.hasMore ? "- This is one batch of the day, not the full day; consolidate only what appears in this batch." : "- This is the final or complete batch of the day.",
     "",
-    "总原则：",
-    "- 原始聊天不要逐条变成记忆，只保留未来真的会用到的事实、偏好、边界、项目进展、承诺。",
-    "- 宁可少记，也不要把临时语气、寒暄、重复话、空内容、调试内容写进长期记忆。",
-    "- 当旧记忆和新信息冲突时，优先更新或删除旧记忆，不要并排留下互相打架的版本。",
-    "- 当新信息只是旧记忆的更准确版本，优先 memories_to_update，不要 memories_to_add。",
-    "- 稳定事实的首次抽取由 dream 夜间管线负责，产物全部进审核队列；memories_to_add 默认给空数组。",
-    "- 当多条旧记忆重复，保留更完整的一条并删除重复项；必要时先 update 保留项。",
-    "- pinned=true 的旧记忆不能删除，只能在 memories_to_update 中提出更保守的补充。",
-    "- 旧记忆里的临时计划/意图（例如“打算下个月充值X”）如果已经过期、已经发生、或被当天新信息取代，优先更新成持久事实或直接删除，不要让过期的打算一直躺在库里。",
+    "Principles:",
+    "- Do not turn every chat line into a memory; keep only facts, preferences, boundaries, ongoing projects, and promises useful in future conversations.",
+    "- Prefer fewer, clearer memories over transient tone, small talk, duplicates, or debugging noise.",
+    "- Only explicit corrections supersede an earlier stance. Questions, tentative options, speculation, and silence are not decisions. Leave unresolved contradictions for review and state clearly who said what.",
+    "- When new details refine an existing memory, use memories_to_update instead of memories_to_add.",
+    "- First-time extraction of durable facts is handled by the nightly extractor; keep memories_to_add as [] by default.",
+    "- When multiple existing memories duplicate each other, keep the richer one (updating it first if needed) and delete the redundant copies.",
+    "- Never delete pinned=true memories; propose only conservative refinements in memories_to_update.",
+    "- If an old temporary plan or intention has expired, happened, or been replaced today, update it into a durable fact or archive it.",
     speakerRule,
-    "- 不要提到 D1、Vectorize、RAG、数据库、记忆系统、代理层等实现细节。",
+    "- Never mention D1, Vectorize, RAG, databases, memory systems, or proxy internals.",
     ...CHAT_MATERIAL_RULES,
     "",
-    "Dream 输出格式：",
-    "- title 是 12 字以内标题。",
-    "- summary 写成一段简短自然中文，描述这次 dream 整理出了什么。不要编造当天原文没有的具体情节。",
-    "- sections 最多 3 段，每段有 heading 和 content；没有必要可以给空数组。",
-    "- memories_to_add 保留兼容字段，v2 下默认输出空数组。",
-    "- memories_to_update 只针对给出的旧记忆 id。",
-    "- memories_to_update 里的 type 只能从这 8 个里选：fact、event、preference、relationship、boundary、habit、decision、note；项目进展归 fact，承诺/决定归 decision。绝不输出 project、world_fact 等其他值。",
-    "- memories_to_delete 只删除空、重复、明显过期或被新信息否定的旧记忆。",
-    "- 控制总输出长度，宁可少写也不要输出超长 JSON。",
+    "Dream output format:",
+    "- title: a short title (around 3-8 words or <=12 CJK chars).",
+    "- summary: one clear, accurate paragraph describing what was discussed and what this pass organized, strictly grounded in the transcript.",
+    "- sections: up to 3 objects with heading and content, or [] if unnecessary.",
+    "- memories_to_add: compatibility field, default [] in v2.",
+    "- memories_to_update: target only existing memory IDs provided below.",
+    "- For a replacement, write only the current state in up to 120 characters. Keep material qualifiers, omit history, and omit tags to inherit them.",
+    "- For adds or updates with dates in the cited evidence, include valid_from and/or exclusive valid_until as ISO dates or timestamps. Never guess dates.",
+    "- memories_to_update type must be one of: fact, event, preference, relationship, boundary, habit, decision, note (map project progress to fact, promises/decisions to decision).",
+    "- memories_to_delete: remove only empty, duplicate, clearly expired, or contradicted memories.",
+    "- Keep output concise and well-formed.",
     "",
-    "输出 JSON 结构（尖括号里只说明该填什么，不是示例内容，不要照抄；title 和 summary 要写这一批原文实际发生的事）：",
+    "Output JSON shape (angle brackets are placeholders, never copy them verbatim):",
     JSON.stringify({
       date: input.dateLabel,
-      title: "<12 字以内标题>",
-      summary: "<一段话：这一批聊了什么、这次整理实际做了什么；没有改动就如实写没有改动>",
-      sections: [{ heading: "<小标题>", content: "<正文>" }],
+      title: "<short title>",
+      summary: "<one paragraph summarizing what happened in this batch and what was updated; state plainly if no changes were needed>",
+      sections: [{ heading: "<heading>", content: "<content>" }],
       memories_to_add: [],
       memories_to_update: [
         {
           target_id: "mem_x",
-          content: "更新后的旧记忆正文",
+          source_message_ids: ["<supporting message ID>"],
+          content: "<updated memory content>",
           type: "fact",
           importance: 0.88,
           confidence: 0.9,
           tags: ["project"]
         }
       ],
-      memories_to_delete: [{ target_id: "mem_y", reason: "空内容或重复" }]
+      memories_to_delete: [{ target_id: "mem_y", source_message_ids: ["<supporting message ID>"], reason: "empty or duplicate" }]
     }),
     "",
-    "旧长期记忆候选：",
+    ...(input.scopedDecisions ? [DECISION_FORMAT,
+      "Also include a decisions array whose items contain content, type, attributed_role, evidence_quote, source_message_ids, and decision. decision.state_of may list existing memory IDs below whose current-state claim is updated by this decision."] : []),
+    "Existing long-term memories:",
     formatExistingMemories(input.existingMemories),
     "",
-    "今日原始聊天：",
+    "Today's raw conversation:",
     formatTranscript(input.messages, speakers)
   ].join("\n");
 }
@@ -146,10 +160,10 @@ export async function callDigestModel(
   const request: OpenAIChatRequest = {
     model,
     messages: [
-      { role: "system", content: "你是严格的 JSON 生成器。你只输出 JSON，不要输出思考过程。" },
+      { role: "system", content: "You are a strict JSON generator. Output valid JSON only, with no markdown fences and no reasoning." },
       { role: "user", content: prompt }
     ],
-    max_tokens: readDreamMaxTokens(env),
+    ...dreamOutputLimit(env, model),
     response_format: {
       type: "json_object"
     },
@@ -271,6 +285,8 @@ export async function runExtractPhase(
     messages: MessageRecord[];
     existingMemories: MemoryApiRecord[];
     hasMore: boolean;
+    extractMessageIds?: ReadonlySet<string>;
+    deadlineAt?: number;
   }
 ): Promise<{
   messages: MessageRecord[];
@@ -285,22 +301,36 @@ export async function runExtractPhase(
   let messages = input.messages;
   let hasMore = input.hasMore;
   let reductions = 0;
-  const deadlineAt = Date.now() + EXTRACT_PHASE_BUDGET_MS;
+  const deadlineAt = Math.min(Date.now() + EXTRACT_PHASE_BUDGET_MS, input.deadlineAt ?? Infinity);
   const speakers = speakersForNamespace(await loadConfig(env), input.namespace);
+  const owned = input.extractMessageIds;
+  const project = isCurrentStateEnabled(env);
+  const hasDecisionCue = messages.some(message => message.role === "user" && (!owned || owned.has(message.id))
+    && isExplicitDecisionText(message.content));
+  const pendingScopes = hasDecisionCue ? await listPendingDecisionScopes(env.DB, input.namespace) : [];
+  const existingScopes = input.existingMemories.flatMap(memory =>
+    memory.fact_key?.startsWith("decision:user/") ? [memory.fact_key.slice("decision:".length)] : []);
+  const scopedInstructions = project || hasDecisionCue ? [
+    DECISION_FORMAT,
+    `Existing and pending decision scopes (reuse when matching): ${JSON.stringify([...new Set([...existingScopes, ...pendingScopes])])}`
+  ].join("\n") : undefined;
 
   for (;;) {
+    const extractMessages = owned ? messages.filter(message => owned.has(message.id)) : messages;
+    if (!extractMessages.length) return { messages, hasMore, modelResult: { digest: {} }, extractedMemories: [] };
     const prompt = buildDigestPrompt({
       dateLabel: input.dateLabel,
       startIso: input.startIso,
       endIso: input.endIso,
-      messages,
+      messages: extractMessages,
       existingMemories: input.existingMemories,
       hasMore,
-      speakers
+      speakers,
+      scopedDecisions: project
     });
     const modelResult = await callDigestModel(env, prompt, {
       dateLabel: input.dateLabel,
-      messageCount: messages.length,
+      messageCount: extractMessages.length,
       memoryCount: input.existingMemories.length,
       hasMore,
       deadlineAt
@@ -309,9 +339,10 @@ export async function runExtractPhase(
     if (modelResult.digest) {
       extractResult = await extractDreamMemoriesFromMessages(env, {
         namespace: input.namespace,
-        messages,
+        messages: extractMessages,
         speakers,
         dateLabel: input.dateLabel,
+        decisionInstructions: scopedInstructions,
         deadlineAt
       });
     }
@@ -329,11 +360,30 @@ export async function runExtractPhase(
       reductions += 1;
       continue;
     }
+    if (modelResult.digest && extractMessages.length !== messages.length) {
+      const ids = new Set(extractMessages.map(message => message.id));
+      const citesOnlyNew = (item: { source_message_ids?: string[] }) =>
+        Boolean(item.source_message_ids?.length && item.source_message_ids.every(id => ids.has(id)));
+      const digest = modelResult.digest;
+      digest.memories_to_add = digest.memories_to_add?.filter(citesOnlyNew);
+      digest.memories_to_update = digest.memories_to_update?.filter(citesOnlyNew);
+      digest.memories_to_delete = digest.memories_to_delete?.filter(citesOnlyNew);
+      digest.decisions = digest.decisions?.filter(citesOnlyNew);
+    }
+    if (modelResult.digest?.decisions) {
+      modelResult.digest.decisions = project
+        ? modelResult.digest.decisions.flatMap(candidate => groundCandidate(candidate, extractMessages))
+        : undefined;
+    }
+    const candidates = [...(modelResult.digest?.decisions ?? []), ...(extractResult?.memories ?? [])];
+    if (modelResult.digest && extractResult && !extractResult.reason && project) {
+      candidates.push(...await extractDecisionFallback(env, { namespace: input.namespace, messages: extractMessages, candidates, deadlineAt }));
+    }
     return {
       messages,
       hasMore,
       modelResult,
-      extractedMemories: extractResult?.memories ?? [],
+      extractedMemories: candidates,
       extractReason: extractResult?.reason,
       extractModel: extractResult?.model,
       extractStatus: extractResult?.status,

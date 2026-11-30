@@ -1,5 +1,8 @@
 import type { Env } from "../types";
+import { isWorkersAiModel } from "../proxy/openaiAdapter";
 import { readPositiveInt, readString } from "./dreamUtils";
+import { DEFAULT_DREAM_MODEL, readDreamMaxTokens, WORKERS_AI_OUTPUT_LIMIT } from "./dreamDefaults";
+export { DEFAULT_DREAM_MODEL, readDreamMaxTokens } from "./dreamDefaults";
 
 const DEFAULT_MAX_MESSAGES = 40;
 const DEFAULT_MEMORY_CONTEXT_LIMIT = 40;
@@ -26,8 +29,6 @@ export function readFirstEnvValue(...values: unknown[]): unknown {
   return undefined;
 }
 
-const DEFAULT_DREAM_MODEL = "workers-ai/@cf/openai/gpt-oss-120b";
-
 export function readDreamModel(env: Env): string | null {
   return (
     readString(readFirstEnvValue(env.DREAM_MODEL, env.DAILY_DIGEST_MODEL, env.SUMMARY_MODEL)) ||
@@ -47,8 +48,15 @@ export function readDreamMaxMessages(env: Env): number {
   );
 }
 
-export function readDreamMaxTokens(env: Env): number {
-  return readPositiveInt(readFirstEnvValue(env.DREAM_MAX_TOKENS, env.DAILY_DIGEST_MAX_TOKENS), 3000, 8000);
+/**
+ * The only length parameter a background call sends. Unset, it sends none and the model decides how
+ * long to think and answer, so any route works. Workers AI is the exception: models such as gpt-oss
+ * default to 256 tokens there, which cuts the JSON short, so they get a roomy limit instead.
+ */
+export function dreamOutputLimit(env: Env, model: string): { max_tokens?: number } {
+  const set = readDreamMaxTokens(env);
+  if (set !== undefined) return { max_tokens: set };
+  return isWorkersAiModel(model) ? { max_tokens: WORKERS_AI_OUTPUT_LIMIT } : {};
 }
 
 export function readDreamMemoryContextLimit(env: Env): number {

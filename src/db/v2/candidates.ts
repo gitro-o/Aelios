@@ -1,8 +1,11 @@
-import { clampMemoryType } from "../../memory/canonicalTypes";
+import type { MemoryProvenance } from "../../memory/provenance";
+import { sha256Hex } from "../../utils/hash";
+import { storedMemoryType } from "../../memory/canonicalTypes";
 import { newId } from "../../utils/ids";
 import { nowIso } from "../../utils/time";
 
 export interface MemoryCandidateRow {
+  provenance?: string | null;
   id: string;
   namespace: string;
   type: string;
@@ -18,9 +21,13 @@ export interface MemoryCandidateRow {
   decision_note: string | null;
   created_at: string;
   updated_at: string;
+  // 抽取时提出的有效时间，批准时带到记忆上 (0036)。
+  valid_from?: string | null;
+  valid_until?: string | null;
 }
 
 export interface CreateMemoryCandidateInput {
+  provenance?: MemoryProvenance;
   namespace: string;
   type: string;
   content: string;
@@ -32,15 +39,31 @@ export interface CreateMemoryCandidateInput {
   source?: string;
   targetMemoryId?: string | null;
   decisionNote?: string | null;
+  validFrom?: string | null;
+  validUntil?: string | null;
+  allowWorldFact?: boolean;
 }
 
 export async function createMemoryCandidate(
   db: D1Database,
-  input: CreateMemoryCandidateInput
+  input: CreateMemoryCandidateInput,
+  guard?: D1PreparedStatement
 ): Promise<MemoryCandidateRow> {
   // 幂等闸：同一 namespace 下已有等价的 pending 候选就直接复用，不再入队。
   // dream 每晚重跑会对同一目标反复提删除/更新提案，没有这道闸队列会被灌满重复项。
-  const dup = input.targetMemoryId
+  const observed = input.provenance?.creation_mode === "dream_derived";
+  const dailyDecision = input.provenance?.daily_decision;
+  let id = newId("cand");
+  if (dailyDecision) {
+    id = `cand_${(await sha256Hex(JSON.stringify([input.namespace, dailyDecision.scope_key, dailyDecision.date]))).slice(0, 32)}`;
+  } else if (observed) {
+    const refs = input.sourceMessageIds?.length ? input.sourceMessageIds : input.provenance?.inputs;
+    const target = input.source === "dream_extract" ? null : input.targetMemoryId;
+    const op = input.provenance?.proposed_operation;
+    const signature = [input.namespace, input.source, input.content, input.factKey, target, [...new Set(refs)].sort(), ...(op ? [op] : [])];
+    id = `cand_${(await sha256Hex(JSON.stringify(signature))).slice(0, 32)}`;
+  }
+  const dup = dailyDecision ? null : observed ? await getMemoryCandidateById(db, { namespace: input.namespace, id }) : input.targetMemoryId
     ? await db
         .prepare(
           `SELECT * FROM memory_candidates
@@ -59,33 +82,55 @@ export async function createMemoryCandidate(
         .first<MemoryCandidateRow>();
   if (dup) return dup;
 
-  const id = newId("cand");
+  const { record, statement } = bindMemoryCandidateInsert(db, input, id);
+  if (guard) await db.batch([guard, statement]);
+  else await statement.run();
+
+  return dailyDecision ? await getMemoryCandidateById(db, { namespace: input.namespace, id }) ?? record : record;
+}
+
+export function bindMemoryCandidateInsert(db: D1Database, input: CreateMemoryCandidateInput, id = newId("cand")) {
   const now = nowIso();
   const record: MemoryCandidateRow = {
     id,
+    provenance: JSON.stringify(input.provenance) ?? null,
     namespace: input.namespace,
-    type: clampMemoryType(input.type, "note"),
+    type: storedMemoryType(input.type, "note", input.allowWorldFact),
     content: input.content,
     fact_key: input.factKey ?? null,
     confidence: input.confidence ?? 0.5,
     importance: input.importance ?? 0.5,
-    tags: JSON.stringify(input.tags ?? []),
+    tags: input.tags === undefined ? null : JSON.stringify(input.tags),
     source_message_ids: JSON.stringify(input.sourceMessageIds ?? []),
     source: input.source ?? "extract",
     status: "pending",
     target_memory_id: input.targetMemoryId ?? null,
     decision_note: input.decisionNote ?? null,
     created_at: now,
-    updated_at: now
+    updated_at: now,
+    valid_from: input.validFrom ?? null,
+    valid_until: input.validUntil ?? null
   };
 
-  await db
+  const conflict = input.provenance?.daily_decision ? `ON CONFLICT(id) DO UPDATE SET
+    type=excluded.type, content=excluded.content, confidence=excluded.confidence, importance=excluded.importance,
+    tags=excluded.tags, source_message_ids=excluded.source_message_ids, source=excluded.source,
+    provenance=CASE WHEN json_extract(excluded.provenance,'$.daily_decision.at') =
+      json_extract(memory_candidates.provenance,'$.daily_decision.at')
+      THEN json_set(excluded.provenance,'$.daily_decision.ambiguous',json('true')) ELSE excluded.provenance END,
+    decision_note=NULL, updated_at=excluded.updated_at, valid_from=excluded.valid_from, valid_until=excluded.valid_until
+    WHERE memory_candidates.status='pending' AND (
+      json_extract(excluded.provenance,'$.daily_decision.at') > json_extract(memory_candidates.provenance,'$.daily_decision.at')
+      OR (json_extract(excluded.provenance,'$.daily_decision.at') = json_extract(memory_candidates.provenance,'$.daily_decision.at')
+        AND json_extract(excluded.provenance,'$.daily_decision.value') <> json_extract(memory_candidates.provenance,'$.daily_decision.value'))
+    )` : "ON CONFLICT(id) DO NOTHING";
+  const statement = db
     .prepare(
       `INSERT INTO memory_candidates (
         id, namespace, type, content, fact_key, confidence, importance, tags,
         source_message_ids, source, status, target_memory_id, decision_note,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        created_at, updated_at, provenance, valid_from, valid_until
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ${conflict}`
     )
     .bind(
       record.id,
@@ -102,11 +147,10 @@ export async function createMemoryCandidate(
       record.target_memory_id,
       record.decision_note,
       record.created_at,
-      record.updated_at
-    )
-    .run();
-
-  return record;
+      record.updated_at, record.provenance ?? null,
+      record.valid_from ?? null, record.valid_until ?? null
+    );
+  return { record, statement };
 }
 
 // source 过滤：excludeSources 不要这些来源，onlySources 只要这些来源。
@@ -133,20 +177,23 @@ export async function listMemoryCandidates(
     limit: number;
     excludeSources?: readonly string[];
     onlySources?: readonly string[];
+    dailyDecisionsBefore?: string;
   }
 ): Promise<MemoryCandidateRow[]> {
   const limit = Math.min(Math.max(Math.floor(input.limit), 1), 200);
   const status = input.status ?? "pending";
   const filter = sourceFilterSql(input);
+  const dateFilter = input.dailyDecisionsBefore ? ` AND (type <> 'decision' OR COALESCE(json_extract(
+    CASE WHEN json_valid(provenance) THEN provenance END,'$.daily_decision.date'), '') < ?)` : "";
   const result = await db
     .prepare(
       `SELECT *
        FROM memory_candidates
-       WHERE namespace = ? AND status = ?${filter.sql}
+       WHERE namespace = ? AND status = ?${filter.sql}${dateFilter}
        ORDER BY confidence ASC, created_at DESC
        LIMIT ?`
     )
-    .bind(input.namespace, status, ...filter.binds, limit)
+    .bind(input.namespace, status, ...filter.binds, ...(input.dailyDecisionsBefore ? [input.dailyDecisionsBefore] : []), limit)
     .all<MemoryCandidateRow>();
   return result.results ?? [];
 }
@@ -158,7 +205,11 @@ export async function countMemoryCandidates(
   const status = input.status ?? "pending";
   const filter = sourceFilterSql(input);
   const row = await db
-    .prepare(`SELECT COUNT(*) AS count FROM memory_candidates WHERE namespace = ? AND status = ?${filter.sql}`)
+    .prepare(
+      `SELECT COALESCE(SUM(row_count), 0) AS count
+       FROM memory_candidate_counts
+       WHERE namespace = ? AND status = ?${filter.sql}`
+    )
     .bind(input.namespace, status, ...filter.binds)
     .first<{ count: number }>();
   return row?.count ?? 0;
@@ -197,7 +248,7 @@ export async function listJudgeDecisionsSince(
       `SELECT *
        FROM memory_candidates
        WHERE namespace = ? AND status IN ('approved', 'discarded') AND updated_at >= ?
-         AND (decision_note LIKE 'judge%' OR decision_note LIKE 'undo: judge%')
+         AND (decision_note LIKE 'judge%' OR decision_note LIKE 'undo: judge%' OR decision_note LIKE 'reused: judge%')
        ORDER BY updated_at DESC
        LIMIT ?`
     )
@@ -215,6 +266,13 @@ export async function getMemoryCandidateById(
     .bind(input.namespace, input.id)
     .first<MemoryCandidateRow>();
   return row ?? null;
+}
+
+/** Recover a committed approval if delivery stopped before the candidate status was saved. */
+export async function approvedCandidateMemory(db: D1Database, namespace: string, candidateId: string): Promise<string | null> {
+  const row = await db.prepare(`SELECT id FROM memories WHERE namespace=? AND json_extract(provenance,'$.candidate_id')=?`)
+    .bind(namespace, candidateId).first<{id:string}>();
+  return row?.id ?? null;
 }
 
 export async function updateMemoryCandidateStatus(

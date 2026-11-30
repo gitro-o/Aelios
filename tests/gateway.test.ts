@@ -7,15 +7,17 @@ import worker from "../src/index";
 import { identityNamespace, identityReadNamespaces, invalidateSettingsCache, loadSettings, speakersForNamespace, validateConfig } from "../src/gateway/config";
 import { applySettings, describeSettings, validateSettings } from "../src/gateway/settings";
 import { appendMemory, classifyTurn, canonical } from "../src/gateway/protocol";
-import { anthropicClaude, catalogClaude, catalogUrl, forgetRestRefusals, nativeAnthropic, resolveUpstream, restRefused, routeFor, rejectedToolFields } from "../src/gateway/upstream";
+import { anthropicClaude, catalogClaude, catalogUrl, forgetRestRefusals, nativeAnthropic, refusedThinkingBinding, resolveUpstream, restRefused, routeFor, rejectedToolFields } from "../src/gateway/upstream";
 import { callOpenAICompat } from "../src/proxy/openaiAdapter";
 import { OutputCollector, observeResponse, persistExchange, prepareExchange, dispatchExchange } from "../src/gateway/record";
 import { getOrCreateConversation } from "../src/db/conversations";
+import { listStaleWorldFacts } from "../src/db/retention";
 import { saveUserMessages } from "../src/db/messages";
 import { backfillFts } from "../src/memory/fts";
+import { formatDateLabel } from "../src/utils/time";
 
 import { lexicalOverlapScore, shapeRecallQuery } from "../src/memory/queryShape";
-import { codingClient, codingSpeech, isSpeechTool, stripCodeBlocks } from "../src/gateway/coding";
+import { codingClient, codingSpeech, isSpeechTool, stripCodeContent } from "../src/gateway/coding";
 
 // Test production modules and SQL with deterministic HTTP and Workers AI doubles.
 (crypto.subtle as any).timingSafeEqual = (a: Uint8Array, b: Uint8Array) => timingSafeEqual(a, b);
@@ -54,6 +56,7 @@ beforeEach(() => {
   } };
   invalidateSettingsCache();
   forgetRestRefusals();
+  refusedThinkingBinding.clear();
   calls = []; queue = []; pending = [];
   ctx = { waitUntil(p: Promise<unknown>) { pending.push(p); } };
   env = { DB: db, CHATBOX_API_KEY: "owner-key", IM_API_KEY: "im-key", MEMORY_MCP_API_KEY: "mcp-key",
@@ -115,6 +118,90 @@ test("migrations, native chat recall, namespace isolation, original text and Que
   await run("/v1/chat/completions", continuation);
   assert.deepEqual(calls[1].query.messages, continuation.messages);
   assert.equal(queue[1].kind, "tool"); assert.equal(queue[1].userText, "");
+});
+
+test("gateway archives visible chat once and never injects archive-only text", async () => {
+  env.CHAT_ARCHIVE_ENABLED = "true";
+  const { archiveWriteStatements, searchChatArchive } = await import("../src/db/chatArchive");
+  await db.batch(await archiveWriteStatements(db, "partner-a", [{ id: "archive-only", role: "assistant",
+    content: "柚子约定是档案专用的原话。", conversation_id: "old", source: "import:test", created_at: "2021-01-01", position: 0 }]));
+  const result = await run("/v1/chat/completions", { model: "partner", messages: [{ role: "user", content: "上次说的柚子约定是什么？" }] });
+  assert.equal(result.response.status, 200);
+  assert.doesNotMatch(JSON.stringify(calls[0].query), /档案专用的原话/);
+  await persistExchange(env, queue[0]);
+  await persistExchange(env, queue[0]);
+  assert.equal(count("chat_archive"), 3);
+  assert.equal(count("chat_archive_fts"), 3);
+  const search = await searchChatArchive(db, "partner-a", { query: "你好" });
+  assert.deepEqual(search.hits?.map(hit => hit.text), ["你好，记住了。"]);
+  await persistExchange(env, { ...queue[0], id: "aux", userId: "aux-user", kind: "auxiliary" });
+  assert.equal(count("chat_archive"), 3);
+});
+
+test("GPT Chat recall preserves each original message across OpenAI, Cloudflare and OpenRouter", async () => {
+  const account = "d".repeat(32);
+  const cases = [
+    { address: "https://api.openai.com/v1", model: "gpt-6.2-sol", role: "developer", url: "https://api.openai.com/v1/chat/completions" },
+    { address: account, model: "openai/gpt-4o-mini", role: "system", url: `https://gateway.ai.cloudflare.com/v1/${account}/default/compat/chat/completions` },
+    { address: account, model: "openrouter/openai/gpt-6.1-sol:floor", role: "developer", url: `https://gateway.ai.cloudflare.com/v1/${account}/default/compat/chat/completions` },
+    { address: "https://openrouter.ai/api/v1", model: "openai/gpt-5-mini", role: "developer", url: "https://openrouter.ai/api/v1/chat/completions" }
+  ];
+  precious("partner-a", "喜欢 Cloudflare");
+  precious("partner-b", "Cloudflare private memory from a different identity");
+  const history = [{ role: "system", content: "Stable policy." }, { role: "user", content: [{ type: "text", text: "我们喜欢什么？" }] }];
+  for (const { address, model, role, url } of cases) {
+    setConfig({ ...config([{ ...identity(), models: [model] }]), upstream: { address } });
+    const first = await run("/v1/chat/completions", { model, messages: history, prompt_cache_key: "client-key" });
+    assert.equal(first.response.status, 200);
+    assert.equal(first.response.headers.get("x-aelios-memory"), "injected");
+    const wire = calls.at(-1);
+    assert.equal(wire.url, url);
+    assert.equal(wire.query.model, model);
+    assert.equal(wire.query.prompt_cache_key, "client-key");
+    assert.deepEqual(wire.query.messages.slice(0, -1), history);
+    assert.equal(wire.query.messages.at(-1).role, role);
+    assert.match(wire.query.messages.at(-1).content, /喜欢 Cloudflare/);
+    assert.doesNotMatch(JSON.stringify(wire.query), /different identity/);
+    assert.equal(queue.at(-1).userText, "我们喜欢什么？");
+
+    const next = [...history, { role: "assistant", content: "Hello." }, { role: "user", content: "继续。" }];
+    await run("/v1/chat/completions", { model, messages: next });
+    assert.deepEqual(calls.at(-1).query.messages.slice(0, next.length), next);
+  }
+});
+
+test("GPT Responses uses the model's instruction placement without rewriting history", async () => {
+  const account = "d".repeat(32);
+  const cases = [
+    { address: "https://api.openai.com/v1", model: "gpt-6.2-sol", instructionsAfter: true },
+    { address: account, model: "openai/gpt-6.2-astra", instructionsAfter: true },
+    { address: account, model: "openai/gpt-5-mini", instructionsAfter: false },
+    { address: account, model: "openrouter/openai/gpt-6.2-sol", instructionsAfter: false },
+    { address: "https://openrouter.ai/api/v1", model: "openai/gpt-6.2-sol", instructionsAfter: false }
+  ];
+  precious("partner-a", "喜欢 Cloudflare");
+  const instructions = "Caller instructions.";
+  const input = [{ type: "message", role: "developer", content: "Stable policy." },
+    { type: "message", role: "user", content: [{ type: "input_text", text: "我们喜欢什么？", prompt_cache_breakpoint: { mode: "explicit" } }] }];
+  for (const { address, model, instructionsAfter } of cases) {
+    setConfig({ ...config([{ ...identity(), models: [model] }]), upstream: { address } });
+    const { response } = await run("/v1/responses", { model, input, instructions });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-aelios-memory"), "injected");
+    const { query } = calls.at(-1);
+    assert.deepEqual(query.input.slice(0, input.length), input);
+    assert.equal(query.store, false);
+    if (instructionsAfter) {
+      assert.equal(query.input.length, input.length);
+      assert.ok(query.instructions.startsWith(`${instructions}\n\n`));
+      assert.match(query.instructions, /喜欢 Cloudflare/);
+    } else {
+      assert.equal(query.instructions, instructions);
+      assert.equal(query.input.length, input.length + 1);
+      assert.equal(query.input.at(-1).role, "developer");
+      assert.match(query.input.at(-1).content, /喜欢 Cloudflare/);
+    }
+  }
 });
 
 // message_id is UNINDEXED in FTS5: `DELETE FROM message_fts WHERE message_id = ?` reads the whole
@@ -238,7 +325,7 @@ test("Anthropic tool_result is not human; client beta, signatures, tools and cac
   assert.equal(calls[0].headers["x-api-key"], undefined);
   assert.equal(queue[0].kind, "tool"); assert.equal(queue[0].assistantText, "Claude reply");
 });
-test("model tool calls are recorded; delivery receipts and tool results are not", async () => {
+test("the gateway captures speech tool calls and leaves work tool calls on the wire", async () => {
   const mock = globalThis.fetch;
   globalThis.fetch = async (url: any, init: any) => {
     calls.push({ url: String(url), headers: Object.fromEntries(new Headers(init?.headers)), query: JSON.parse(init?.body as string) });
@@ -253,14 +340,14 @@ test("model tool calls are recorded; delivery receipts and tool results are not"
     });
   };
   try {
-    const { response } = await run("/v1/messages", {
+    const { response, text } = await run("/v1/messages", {
       model: "partner", max_tokens: 16, messages: [{ role: "user", content: "晚饭呢" }]
     });
     assert.equal(response.status, 200);
     assert.match(queue[0].assistantText, /weixin_send/);
     assert.match(queue[0].assistantText, /今晚吃什么/);
-    assert.match(queue[0].assistantText, /bash/);
-    assert.match(queue[0].assistantText, /date/);
+    assert.match(text, /"command":"date"/);
+    assert.doesNotMatch(queue[0].assistantText, /bash|date/);
     assert.doesNotMatch(queue[0].assistantText, /已回她/);
     await persistExchange(env, { ...queue[0], completion: "complete" });
     const assistant = sqlite.prepare("SELECT content FROM messages WHERE role = 'assistant'").get() as { content: string };
@@ -415,6 +502,34 @@ test("Responses terminal snapshot does not duplicate deltas; broken stream stays
   broken.chunk(new TextEncoder().encode('data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n'));
   broken.finish(); assert.equal(broken.complete, false);
 });
+
+test("Responses stream captures final speech alongside work calls after oversized progress", async () => {
+  const progress = "Checking the files. ".repeat(500);
+  const answer = "修好了。\n```\nprivate code\n```\n可以继续了。";
+  const message = (phase: string, text: string) => ({
+    type: "message", role: "assistant", phase, content: [{ type: "output_text", text }]
+  });
+  const work = { type: "custom_tool_call", name: "apply_patch", input: "private patch" };
+  const spoken = { type: "function_call", name: "send_message", arguments: "{\"text\":\"好了\"}" };
+  const raw = [
+    { type: "response.output_text.delta", output_index: 0, delta: progress },
+    { type: "response.output_item.added", output_index: 1, item: work },
+    { type: "response.output_text.delta", output_index: 2, delta: answer },
+    { type: "response.completed", response: {
+      status: "completed", output: [message("commentary", progress), work, message("final_answer", answer), spoken]
+    } }
+  ].map(event => `data: ${JSON.stringify(event)}\n\n`).join("");
+  globalThis.fetch = async () => new Response(raw, { headers: { "content-type": "text/event-stream" } });
+
+  const { response, text } = await run("/v1/responses", { model: "partner", input: "请帮我改一下", stream: true },
+    { originator: "codex_cli_rs" });
+  assert.equal(response.headers.get("x-aelios-coding"), "client:codex");
+  assert.equal(text, raw);
+  assert.equal(queue.length, 1);
+  assert.equal(queue[0].completion, "complete");
+  assert.equal(queue[0].assistantText, '修好了。\n[code]\n可以继续了。\nsend_message {"text":"好了"}');
+});
+
 test("cancellation cancels upstream and records interrupted state", async () => {
   let cancelled = false; let interrupted = false;
   const source = new ReadableStream({ pull(c) { c.enqueue(new TextEncoder().encode('data: {"choices":[{"index":0,"delta":{"content":"half"}}]}\n\n')); }, cancel() { cancelled = true; } });
@@ -941,6 +1056,45 @@ test("a token without Workers AI Read keeps Claude working on the provider endpo
   assert.match(calls[2].url, /\/her-gateway\/anthropic\/v1\/messages$/);
 });
 
+test("a provider AI Gateway does not know (meta/…) goes to the AI REST API, and skips the gateway from then on", async () => {
+  const acct = "c".repeat(32);
+  setConfig({ ...config(), upstream: { address: acct } });
+  env.AI_GATEWAY_ID = "her-gateway";
+  const mock = globalThis.fetch;
+  globalThis.fetch = async (url: any, init: any) => {
+    if (String(url).startsWith("https://gateway.ai.cloudflare.com/")) {
+      calls.push({ url: String(url), headers: Object.fromEntries(new Headers(init.headers)), query: JSON.parse(init.body) });
+      return Response.json({ success: false, result: [], messages: [], error: [{ code: 2008, message: "Invalid provider" }] }, { status: 400 });
+    }
+    return mock(url, init);
+  };
+  const body = { model: "meta/muse-ember-1.0", messages: [{ role: "user", content: "Hi" }] };
+  const first = await run("/v1/chat/completions", body);
+  assert.equal(first.response.status, 200);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, `https://gateway.ai.cloudflare.com/v1/${acct}/her-gateway/compat/chat/completions`);
+  assert.equal(calls[1].url, `https://api.cloudflare.com/client/v4/accounts/${acct}/ai/v1/chat/completions`);
+  assert.equal(calls[1].query.model, "meta/muse-ember-1.0");
+  assert.equal(calls[1].headers.authorization, "Bearer cf-token");
+  assert.equal(calls[1].headers["cf-aig-gateway-id"], "her-gateway");
+  // Another model of the same provider goes straight to REST; other providers still try the gateway first.
+  await run("/v1/chat/completions", { ...body, model: "meta/muse-spark-1.0" });
+  assert.equal(calls.length, 3);
+  assert.match(calls[2].url, /api\.cloudflare\.com\/.*\/ai\/v1\/chat\/completions$/);
+  await run("/v1/responses", { model: "meta/muse-ember-1.0", input: "Hi" });
+  assert.equal(calls.length, 4);
+  assert.match(calls[3].url, /\/ai\/v1\/responses$/);
+  // A 400 for any other reason is the caller's, passed on as it came.
+  globalThis.fetch = async (url: any, init: any) => {
+    calls.push({ url: String(url), headers: Object.fromEntries(new Headers(init.headers)), query: JSON.parse(init.body) });
+    return Response.json({ error: { message: "max_tokens too large" } }, { status: 400 });
+  };
+  const refused = await run("/v1/chat/completions", { ...body, model: "openai/gpt-5.1" });
+  assert.equal(refused.response.status, 400);
+  assert.equal(calls.length, 5);
+  globalThis.fetch = mock;
+});
+
 test("a refusal from the model itself is passed on, not retried elsewhere", async () => {
   setConfig({ ...config(), upstream: { address: "c".repeat(32) } });
   globalThis.fetch = async (url: any, init: any) => {
@@ -997,6 +1151,121 @@ test("default thinking mode keeps the tool loop after an injected turn working o
   for (const model of ["google-vertex-ai/claude-opus-5-5", "custom-navy/claude-opus-5-5", "openrouter/anthropic/claude-opus-5-5"]) {
     assert.equal(nativeAnthropic(routeFor(resolved, "messages", model)), false, model);
   }
+});
+
+test("auto resumes signed Claude tool calls through OpenRouter and custom Messages routes", async () => {
+  const account = "e".repeat(32);
+  const routes = [
+    { model: "openrouter/anthropic/claude-fable-5.2", address: account, path: /\/openrouter\/v1\/messages$/ },
+    { model: "custom-relay/anthropic.ClAuDe-fable", address: account, path: /\/custom-relay\/messages$/ },
+    { model: "mirror_Claude", address: "https://upstream.test/ai/v1", path: /\/ai\/v1\/messages$/ }
+  ];
+  const plain: any = identity();
+  delete plain.anthropicThinking;
+  precious("partner-a", "Cloudflare fan");
+  const user = { role: "user", content: "Cloudflare" };
+  const body = { max_tokens: 2048, thinking: { type: "adaptive" }, messages: [user] };
+  const toolUse = [
+    { type: "thinking", thinking: "", signature: "opaque-bound-signature" },
+    { type: "tool_use", id: "r1", name: "ping", input: {} },
+    { type: "tool_use", id: "r2", name: "ping", input: {} }
+  ];
+  const results = { role: "user", content: [
+    { type: "tool_result", tool_use_id: "r1", content: "pong" },
+    { type: "tool_result", tool_use_id: "r2", content: "pong" }
+  ] };
+  const mock = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const response = await mock(url, init);
+    const { query, headers } = calls.at(-1);
+    if (query.messages.length === 1) {
+      return Response.json({ model: query.model, content: toolUse, stop_reason: "tool_use" });
+    }
+    if (query.thinking?.block_binding?.prefix_mismatch_behavior === "drop_block" &&
+      headers["anthropic-beta"]?.includes("thinking-binding-controls-2026-08-01")) return response;
+    return Response.json({ error: { message: "Invalid signature. The block is bound to a different conversation" } }, { status: 400 });
+  };
+  for (const { model, address, path } of routes) {
+    setConfig({ ...config([{ ...plain, models: [model] }]), upstream: { address } });
+    const start = calls.length;
+    const first = await run("/v1/messages", { ...body, model });
+    assert.equal(first.response.status, 200, model);
+    assert.equal(first.response.headers.get("x-aelios-memory"), "injected");
+    assert.match(calls[start].query.messages[0].content, /Cloudflare fan/);
+    assert.equal(JSON.parse(first.text).stop_reason, "tool_use");
+    const messages = [user, { role: "assistant", content: JSON.parse(first.text).content }, results];
+    const next = await run("/v1/messages", { ...body, model, messages }, { "anthropic-beta": "interleaved-thinking-2025-05-14" });
+    assert.equal(next.response.status, 200, model);
+    assert.equal(next.response.headers.get("x-aelios-memory"), "skipped");
+    assert.match(next.text, /Claude reply/);
+    assert.equal(calls.length, start + 2);
+    assert.deepEqual(calls[start + 1].query.messages, messages);
+    assert.match(calls[start + 1].headers["anthropic-beta"], /interleaved-thinking-2025-05-14/);
+    assert.match(calls[start + 1].url, path);
+  }
+
+  globalThis.fetch = mock;
+  const model = routes[1].model;
+  const messages = [user, { role: "assistant", content: toolUse }, results];
+  for (const other of ["openrouter/google/gemini-4-hydrogen", "custom-relay/other-model"]) {
+    setConfig({ ...config([{ ...plain, models: [other] }]), upstream: { address: account } });
+    await run("/v1/messages", { ...body, model: other, messages });
+    assert.deepEqual(calls.at(-1).query.thinking, body.thinking);
+    assert.equal(calls.at(-1).headers["anthropic-beta"], undefined);
+  }
+  for (const mode of ["passthrough", "auto"]) {
+    setConfig({ ...config([{ ...plain, models: [model], anthropicThinking: mode }]), upstream: { address: account } });
+    await run("/v1/messages", { ...body, model, messages, ...(mode === "auto" ? { thinking: { type: "disabled" } } : {}) });
+    assert.equal(calls.at(-1).query.thinking.block_binding, undefined);
+    assert.equal(calls.at(-1).headers["anthropic-beta"], undefined);
+  }
+  setConfig({ ...config([{ ...plain, models: ["other"] }]), upstream: { address: account } });
+  await run("/v1/messages", { ...body, model, messages });
+  assert.deepEqual(calls.at(-1).query.thinking, body.thinking);
+});
+
+test("Claude upstreams that reject automatic binding get the client's thinking and betas", async () => {
+  const model = "google-vertex-ai/claude-opus-5-5";
+  const plain = { ...identity(), models: [model], anthropicThinking: "auto" };
+  const settings = { ...config([plain]), upstream: { address: "e".repeat(32) } };
+  setConfig(settings);
+  const body = { model, max_tokens: 2048, thinking: { type: "enabled", budget_tokens: 1024, display: "summarized" },
+    messages: [{ role: "user", content: "Hello" }] };
+  const headers = { "anthropic-beta": "client-beta" };
+  const mock = globalThis.fetch;
+  let rejection = "unrecognizedProperty=block_binding";
+  globalThis.fetch = async (url, init) => {
+    const response = await mock(url, init);
+    return calls.at(-1).query.thinking.block_binding
+      ? Response.json({ error: { message: rejection } }, { status: 400 }) : response;
+  };
+  for (const message of [rejection, "Unsupported beta thinking-binding-controls-2026-08-01"]) {
+    refusedThinkingBinding.clear();
+    rejection = message;
+    const start = calls.length;
+    const { response } = await run("/v1/messages", body, headers);
+    assert.equal(response.status, 200);
+    assert.equal(calls.length, start + 2);
+    assert.equal(calls[start].query.thinking.block_binding.prefix_mismatch_behavior, "drop_block");
+    assert.deepEqual(calls[start + 1].query.thinking, body.thinking);
+    assert.deepEqual(calls[start + 1].query.messages, calls[start].query.messages);
+    assert.equal(calls[start + 1].headers["anthropic-beta"], "client-beta");
+    // Learned for this route: the next request goes out once, as the client sent it.
+    const next = calls.length;
+    assert.equal((await run("/v1/messages", body, headers)).response.status, 200);
+    assert.equal(calls.length, next + 1);
+    assert.deepEqual(calls[next].query.thinking, body.thinking);
+    assert.equal(calls[next].headers["anthropic-beta"], "client-beta");
+  }
+  refusedThinkingBinding.clear();
+  rejection = "Invalid signature in thinking block";
+  const start = calls.length;
+  assert.equal((await run("/v1/messages", body, headers)).response.status, 400);
+  assert.equal(calls.length, start + 1);
+  rejection = "unrecognizedProperty=block_binding";
+  setConfig({ ...settings, identities: [{ ...plain, anthropicThinking: "drop_block" }] });
+  assert.equal((await run("/v1/messages", body, headers)).response.status, 400);
+  assert.equal(calls.length, start + 2);
 });
 
 test("a model that refuses the guessed thinking gets the request exactly as the client sent it", async () => {
@@ -1141,6 +1410,22 @@ test("identity speaker names are optional, bounded, and used by the matching wri
   assert.deepEqual(JSON.parse((await run("/api/gateway/config")).text).identities[0].userName, "小南");
 });
 
+test("first meeting dates round-trip independently for assistants in a shared space", async () => {
+  for (const metOn of ["", "2025-02-29", "2026-04-31", "2026-1-01", "0000-01-01", "2026-01-01T00:00:00Z", null]) {
+    assert.throws(() => validateConfig({ ...config(), identities: [{ ...identity(), metOn }] }), /metOn/);
+  }
+  const first = identity();
+  const second = { ...first, slug: "other" };
+  const identities = [{ ...first, metOn: "2024-02-29" }, { ...second, metOn: "2025-04-01" }];
+  assert.equal((await worker.fetch(request("/api/gateway/config", { ...config(), identities }, {}, "PUT"), env, ctx)).status, 200);
+  let saved = JSON.parse((await run("/api/gateway/config")).text).identities;
+  assert.deepEqual(saved.map((item: { metOn?: string }) => item.metOn), ["2024-02-29", "2025-04-01"]);
+  assert.equal((await worker.fetch(request("/api/gateway/config", { identities: [first, identities[1]] }, {}, "PATCH"), env, ctx)).status, 200);
+  saved = JSON.parse((await run("/api/gateway/config")).text).identities;
+  assert.equal(Object.hasOwn(saved[0], "metOn"), false);
+  assert.equal(saved[1].metOn, "2025-04-01");
+});
+
 test("cross-space recall shares one budget, deduplicates and records provenance while writes stay in the new space", async () => {
   const updated = { ...config(), settings: { MEMORY_FILTER_MAX_OUTPUT: "3" }, identities: [{ ...identity(), namespace: "new", readNamespaces: ["old", "shared"] }] };
   setConfig(updated);
@@ -1209,6 +1494,48 @@ test("ordinary-memory injection accounting stays in the source space, not the wr
   assert.ok(lifecycle?.last_injected_at);
 });
 
+test("gateway counts only the memories in the final prompt, once for each successful turn", async () => {
+  setConfig({ ...config(), identities: [{ ...identity(), maxMemoryChars: 256 }] });
+  env.MEMORY_FILTER_MAX_OUTPUT = "3";
+  env.AI.run = async (model: string, input: { contexts: Array<{ text: string }> }) => {
+    if (!model.includes("reranker")) throw new Error("embedding unavailable in test");
+    return { response: input.contexts.map(({ text }, id) => ({ id,
+      score: text.includes("Scarlet") ? 0.98 : text.includes("Indigo") ? 0.05 : 0.5 })) };
+  };
+  const insert = sqlite.prepare(`INSERT INTO memories (id, namespace, type, content, importance, confidence, created_at, updated_at)
+    VALUES (?, 'partner-a', 'world_fact', ?, 1, 1, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')`);
+  insert.run("selected", `Scarlet aquamarine collection ${"contains specimens from the coast. ".repeat(4)}`);
+  insert.run("over-budget", "Amaranth aquamarine collection contains specimens from inland.");
+  insert.run("below-floor", "Indigo aquamarine collection contains specimens from abroad.");
+  const body = { model: "partner", messages: [{ role: "user", content: "aquamarine collection" }] };
+  const counts = () => Object.fromEntries(sqlite.prepare("SELECT id, injection_count FROM memories").all()
+    .map(record => [record.id, record.injection_count]));
+  const stale = async () => (await listStaleWorldFacts(env.DB, "partner-a", "2021-01-01T00:00:00Z")).map(record => record.id).sort();
+  const successful = globalThis.fetch;
+  globalThis.fetch = async () => new Response("unavailable", { status: 503 });
+  assert.equal((await run("/v1/chat/completions", body, { "x-aelios-request-id": "turn-1" })).response.status, 503);
+  assert.deepEqual(await stale(), ["below-floor", "over-budget", "selected"]);
+  assert.deepEqual(counts(), { selected: 0, "over-budget": 0, "below-floor": 0 });
+
+  globalThis.fetch = successful;
+  const send = (turnId: string) => run("/v1/chat/completions", body, { "x-aelios-request-id": turnId });
+  assert.equal((await send("turn-1")).response.headers.get("x-aelios-memory"), "injected");
+  assert.match(calls[0].query.messages[0].content, /Scarlet/);
+  assert.doesNotMatch(calls[0].query.messages[0].content, /Amaranth|Indigo/);
+  assert.deepEqual(counts(), { selected: 1, "over-budget": 0, "below-floor": 0 });
+  assert.deepEqual(await stale(), ["below-floor", "over-budget"]);
+
+  const recordedAt = () => sqlite.prepare("SELECT last_injected_at FROM memory_lifecycle WHERE memory_id='selected'").get()?.last_injected_at;
+  const first = recordedAt();
+  assert.ok(first);
+  await send("turn-1");
+  assert.equal(recordedAt(), first);
+  assert.deepEqual(counts(), { selected: 1, "over-budget": 0, "below-floor": 0 });
+  await send("turn-2");
+  assert.deepEqual(counts(), { selected: 2, "over-budget": 0, "below-floor": 0 });
+  assert.equal(count("memory_injection_receipts"), 2);
+});
+
 test("invalid Anthropic requests fail before HTTP, recall or human-memory writes", async () => {
   for (const extra of [{ max_tokens: undefined }, { max_tokens: "64" }, { thinking: "bad" },
     { thinking: { type: "enabled", budget_tokens: 32 } }, { thinking: { type: "oops" } },
@@ -1272,6 +1599,9 @@ test("reranked recall is wired across sources and stays out of conversation stor
   const records=JSON.parse(history.text).items;
   const trace=records.find((r:any)=>r.selection?.status==="reranked");
   assert.ok(trace.decisions.some((d:any)=>d.injected&&d.excerpt.includes("热豆浆")));
+  assert.equal(trace.items.length, 1);
+  assert.ok(prompt.includes(trace.items[0].excerpt));
+  assert.match(trace.items[0].excerpt, /热豆浆/);
 });
 
 test("reranker failure continues the chat with a lexical fallback", async () => {
@@ -1284,6 +1614,37 @@ test("reranker failure continues the chat with a lexical fallback", async () => 
   assert.equal(rows[0].selection.status,"lexical");assert.equal(rows[0].selection.reason,"reranker_failed");
   assert.equal((await run("/api/gateway/recalls?identity=partner",undefined,{authorization:"Bearer im-key"})).response.status,401);
   assert.equal((await run("/api/gateway/recalls?identity=missing")).response.status,400);
+});
+
+test("recall sources resolve live and imported originals from the recalled item only", async () => {
+  const primary = { ...identity(), readNamespaces: ["partner-a", "shared"] };
+  setConfig(config([primary, { ...primary, slug: "other" }]));
+  sqlite.prepare(`INSERT INTO messages (id, conversation_id, namespace, role, content, created_at)
+    VALUES ('msg-shared', 'chat', 'shared', 'user', 'The complete source message.', '2026-08-02'),
+           ('msg-private', 'chat', 'private', 'user', 'Private source.', '2026-08-02')`).run();
+  sqlite.prepare(`INSERT INTO imported_messages (id, namespace, import_id, role, content, created_at)
+    VALUES ('imsg_old', 'shared', 'import', 'assistant', 'An imported original.', '2025-03-01')`).run();
+  const items = [{ namespace: "shared", excerpt: "The excerpt in the prompt.",
+    source_ids: ["msg-shared", "imsg_old", "expired", "msg-private", "msg-shared"] }];
+  sqlite.prepare(`INSERT INTO memory_events (id, namespace, event_type, payload_json, created_at)
+    VALUES ('recall1', 'partner-a', 'recall_explain', ?, '2026-09-06')`)
+    .run(JSON.stringify({ identity: "partner", items, decisions: [{ namespace: "private", source_ids: ["msg-private"] }] }));
+
+  const url = "/api/gateway/recalls?identity=partner&recall=recall1&item=0";
+  const { response, text } = await run(url + "&namespace=private&ids=msg-private");
+  assert.equal(response.status, 200, text);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const sources = JSON.parse(text);
+  assert.deepEqual(sources.messages.map((message: { content: string }) => message.content),
+    ["The complete source message.", "An imported original."]);
+  assert.equal(sources.missing, 2);
+  assert.equal((await run(url, undefined, { authorization: "Bearer im-key" })).response.status, 401);
+  assert.equal((await run(url.replace("identity=partner", "identity=other"))).response.status, 404);
+  assert.equal((await run(url.replace("item=0", "item=1"))).response.status, 404);
+  assert.equal((await run(url.replace("item=0", "item="))).response.status, 400);
+  setConfig({ ...config(), identities: [{ ...primary, readNamespaces: ["partner-a"] }] });
+  invalidateSettingsCache();
+  assert.equal((await run(url)).response.status, 404);
 });
 
 test("recall history filters identities sharing the same write space", async () => {
@@ -1626,10 +1987,10 @@ test("codingClient knows coding agents by header or by shell plus edit tools", (
 });
 
 test("coding speech keeps words, turns code blocks into [code] and drops code steps", () => {
-  assert.equal(stripCodeBlocks("改成这样：\n```ts\nconst a = 1;\n```\n好了"), "改成这样：\n[code]\n好了");
-  assert.equal(stripCodeBlocks("先看：\n~~~py\nprint(1)\n没关上"), "先看：\n[code]");
-  assert.equal(stripCodeBlocks("行内 `code` 不动"), "行内 `code` 不动");
-  assert.equal(stripCodeBlocks("```\nonly code\n```"), "");
+  assert.equal(stripCodeContent("改成这样：\n```ts\nconst a = 1;\n```\n好了"), "改成这样：\n[code]\n好了");
+  assert.equal(stripCodeContent("先看：\n~~~py\nprint(1)\n没关上"), "先看：\n[code]");
+  assert.equal(stripCodeContent("行内 `code` 不动"), "行内 `code` 不动");
+  assert.equal(stripCodeContent("```\nonly code\n```"), "");
   const said = (content: unknown[]) => {
     const out = new OutputCollector("messages", true);
     out.json({ content, stop_reason: "tool_use" });
@@ -1759,11 +2120,62 @@ test("coding filter: streamed code is dropped as it arrives, and streamed tool a
 });
 
 test("coding filter: a longer closing fence ends the block, and earlier code stays out of recall", async () => {
-  assert.equal(stripCodeBlocks("看：\n```\ncode\n````\n后面的话"), "看：\n[code]\n后面的话");
-  assert.equal(stripCodeBlocks("看：\n````\n```\n还在块里\n````\n后面"), "看：\n[code]\n后面");
+  assert.equal(stripCodeContent("看：\n```\ncode\n````\n后面的话"), "看：\n[code]\n后面的话");
+  assert.equal(stripCodeContent("看：\n````\n```\n还在块里\n````\n后面"), "看：\n[code]\n后面");
   precious("partner-a", "量子猫咪是暗号");
   await run("/v1/chat/completions", { model: "partner", messages: [
-    { role: "user", content: "看这个\n```\n量子猫咪\n```" }, { role: "assistant", content: "嗯" }, { role: "user", content: "好了吗" }] },
-  { "user-agent": "claude-cli/2.1.0 (external, cli)" });
+    { role: "user", content: "看这个\n```\n量子猫咪\n```" }, { role: "assistant", content: "嗯" }, { role: "user", content: "好了吗" }] });
   assert.doesNotMatch(JSON.stringify(calls.at(-1).query.messages.at(-1)), /量子猫咪是暗号/);
+});
+
+test("the gateway forwards a code-only user message without memory capture", async () => {
+  const message = "```sh\nprintf fixture\n```";
+  const { response } = await run("/v1/chat/completions", {
+    model: "partner", messages: [{ role: "user", content: message }]
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-aelios-memory"), "skipped");
+  assert.equal(calls[0].query.messages[0].content, message);
+  assert.equal(queue.length, 0);
+  assert.equal(count("messages"), 0);
+});
+
+test("unfenced examples leave separated conversation and one-line questions eligible for capture", async () => {
+  for (const words of ["const a = 1 和 let a = 1 有什么区别？", "let me = 'happy' 哈哈这是我今天的状态"]) {
+    assert.equal(stripCodeContent(words), words);
+  }
+  assert.equal(stripCodeContent("def fixture():\n    x = 1\n\n    return x"), "");
+  const text = "#!/bin/sh\nprintf fixture\n\nprintf 'fixture again'\n\n我先休息一会儿。";
+  const { response } = await run("/v1/chat/completions", {
+    model: "partner", messages: [{ role: "user", content: text }]
+  });
+  assert.equal(response.status, 200);
+  assert.equal(calls[0].query.messages[0].content, text);
+  assert.equal(queue.length, 1);
+  assert.equal(queue[0].kind, "human");
+  assert.equal(queue[0].userText, "[code]\n\n我先休息一会儿。");
+});
+
+test("on a milestone day the assistant hears it in the day's first few messages, and not in coding sessions", async () => {
+  const today = formatDateLabel(new Date(), "Asia/Singapore");
+  const daysAgo = (days: number) => new Date(Date.parse(today) - days * 86_400_000).toISOString().slice(0, 10);
+  const ask = async (content: string, headers?: Record<string, string>) => {
+    const { response } = await run("/v1/chat/completions", { model: "partner", messages: [{ role: "user", content }] }, headers);
+    return { memory: response.headers.get("x-aelios-memory"), sent: JSON.stringify(calls.at(-1).query.messages) };
+  };
+  const metFor = (days: number) => { const partner = { ...identity(), metOn: daysAgo(days) }; return config([partner]); };
+  setConfig(metFor(600));
+  const first = await ask("早安");
+  assert.equal(first.memory, "injected");
+  assert.match(first.sent, /\[Aelios 纪念日\][^"]*认识满 600 天/);
+  assert.doesNotMatch((await ask("早安", { "user-agent": "claude-cli/2.1.0 (external, cli)" })).sent, /Aelios 纪念日/);
+
+  for (const id of ["a", "b", "c"]) {
+    sqlite.prepare(`INSERT INTO messages (id, conversation_id, namespace, role, content, source, created_at)
+      VALUES (?, 'c', 'partner-a', 'user', '在', 'gateway', ?)`).run(`earlier-${id}`, new Date().toISOString());
+  }
+  assert.doesNotMatch((await ask("还在吗")).sent, /Aelios 纪念日/);
+  sqlite.exec("DELETE FROM messages");
+  setConfig(metFor(601));
+  assert.doesNotMatch((await ask("晚安")).sent, /Aelios 纪念日/);
 });

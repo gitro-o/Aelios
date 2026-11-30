@@ -8,7 +8,8 @@
 // document sources. One deliberate difference: Responses treats function tools as strict unless told otherwise and
 // the other two do not, so `strict` is always written out.
 import { object, type Protocol } from "../gateway/config";
-import type { Body } from "../gateway/protocol";
+import { appendMemory, type Body } from "../gateway/protocol";
+import { gptInstructionsAfterInput, gptRecallPlacement, placeGptRecall } from "../gateway/gpt-recall";
 import { RequestContractError } from "../gateway/request";
 
 export const UNSUPPORTED_FIELDS = [
@@ -169,7 +170,10 @@ function chatToResponses(payload: Body, removed: string[]): Body {
       ...(description !== undefined ? { description } : {}) } };
   }
   if (typeof payload.verbosity === "string") out.text = { ...out.text, verbosity: payload.verbosity };
-  if (typeof payload.reasoning_effort === "string") out.reasoning = { effort: payload.reasoning_effort };
+  if (typeof payload.reasoning_effort === "string") {
+    out.reasoning = { effort: payload.reasoning_effort,
+      ...(!["none", "minimal"].includes(payload.reasoning_effort) ? { summary: "auto" } : {}) };
+  }
   if (typeof payload.prompt_cache_key === "string") out.prompt_cache_key = payload.prompt_cache_key;
 
   for (const field of CHAT_DROPPED) if (payload[field] !== undefined) removed.push(field);
@@ -342,13 +346,29 @@ function messagesToResponses(payload: Body, removed: string[]): Body {
   return out;
 }
 
-/** `payload` is already in the caller's protocol with memory appended; `slug` is the ChatGPT model name. */
-export function toChatGptRequest(payload: Body, protocol: Protocol, slug: string): Converted {
+/** `payload` is in the caller's protocol; `slug` is the ChatGPT model name. */
+export function toChatGptRequest(payload: Body, protocol: Protocol, slug: string, recall = ""): Converted {
   const removed: string[] = [];
-  const body = protocol === "chat" ? chatToResponses(payload, removed)
-    : protocol === "messages" ? messagesToResponses(payload, removed) : cleanResponses(payload, removed);
+  const gpt62 = /^gpt-6\.2(?:-|$)/.test(slug);
+  const placement = gptRecallPlacement(slug, "responses");
+  const request = recall && !placement ? appendMemory(payload, protocol, recall) : payload;
+  const body = protocol === "chat" ? chatToResponses(request, removed)
+    : protocol === "messages" ? messagesToResponses(request, removed) : cleanResponses(request, removed);
+  // Chat clients such as Resident commonly omit effort to use the model's default.
+  // Opt in to 6.2 summaries without overriding that default; explicit none/minimal stays unchanged.
+  if (protocol === "chat" && gpt62 && body.reasoning === undefined) {
+    body.reasoning = { summary: "auto" };
+  }
+  // GPT-6.2 appends top-level instructions after input, outside cacheable prefixes.
+  // Preserve reusable system guidance from translated protocols as a leading developer message.
+  // Keep native Responses callers' own instructions in their chosen position.
+  // https://developers.openai.com/api/docs/guides/prompt-caching
+  if (protocol !== "responses" && gptInstructionsAfterInput(slug) && typeof body.instructions === "string") {
+    body.input.unshift({ role: "developer", content: body.instructions });
+    delete body.instructions;
+  }
   body.model = slug;
   body.store = false;
   body.stream = true;
-  return { body, removed };
+  return { body: recall && placement ? placeGptRecall(body, "responses", placement, recall) : body, removed };
 }

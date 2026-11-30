@@ -8,6 +8,22 @@ export interface Env {
   VECTORIZE_INDEX_NAME?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
   CLOUDFLARE_API_TOKEN?: string;
+  AELIOS_BUILD_COMMIT?: string;
+  AELIOS_BUILD_REPO?: string;
+  AELIOS_BUILD_WORKER?: string;
+  AELIOS_UPDATE_REPO?: string;
+  AELIOS_UPDATE_GITHUB_TOKEN?: string;
+  AELIOS_UPDATE_DEPLOY_HOOK?: string;
+  /** Forgejo repository the update button and sync workflow pull from. */
+  AELIOS_UPSTREAM_URL?: string;
+  /** "release": update from release bundles on the upstream instead of through GitHub. */
+  AELIOS_UPDATE_SOURCE?: string;
+  /** Cloudflare API token for release updates (Workers Scripts and D1, Edit), instead of pasting one in /admin. */
+  AELIOS_UPDATE_CLOUDFLARE_TOKEN?: string;
+  /** Name to try first when the one-click update looks for this Worker with a token. */
+  AELIOS_WORKER_NAME?: string;
+  /** Which version is running (wrangler.toml [version_metadata]); the one-click update finds this Worker by it. */
+  CF_VERSION?: WorkerVersionMetadata;
   PUBLIC_MODEL_NAME?: string;
   CHAT_MODEL?: string;
   DEFAULT_UPSTREAM_MODEL?: string;
@@ -45,6 +61,7 @@ export interface Env {
   MEMORY_SEARCH_MARK_TOP?: string;
   // memory_recall 最低分地板，默认 0.15；调用方可用 min_score 临时覆盖。
   // #37 后地板打在"原始相关性分"上 (降权前)，闸三只影响排序，不再把命中挤出地板。
+  RECALL_PROVENANCE_SELECTION?: string;
   RECALL_MIN_SCORE?: string;
   // E 轴: 亲笔记忆 (authored_by 非空) 的排序加成倍数，默认 1.15。只影响排序，不影响地板。
   MEMORY_AUTHORED_BOOST?: string;
@@ -57,6 +74,8 @@ export interface Env {
   // LMC-5 Y 轴: 2-hop relation expansion. Default off (undefined/"off"/"false") = recall identical to pre-LMC5.
   // Set "on" or "true" to enable hop1/hop2 expansion after vector seed hits.
   RELATION_EXPANSION?: string;
+  // 召回按事实的有效时间调排序 (默认 on；只影响写了有效时间或在替换链上的记忆)。
+  RECALL_VALIDITY?: string;
   // Trigger 召回通道 (migration 0016)。默认全 off；gate 调低会往候选池灌噪音。
   TRIGGER_RECALL?: string;
   TRIGGER_RECALL_GATE?: string;
@@ -65,6 +84,13 @@ export interface Env {
   TRIGGER_BUILD_MODEL?: string;
   ENABLE_DAILY_MEMORY_DIGEST?: string;
   DREAM_NAMESPACE?: string;
+  CURRENT_STATE_PROJECTION?: string;
+  ROLLING_DREAM?: string;
+  ROLLING_WINDOW_MESSAGES?: string;
+  ROLLING_WINDOW_CHARS?: string;
+  ROLLING_STATE_CHARS?: string;
+  ROLLING_CLAIM_TTL_MINUTES?: string;
+  ROLLING_MAX_ATTEMPTS?: string;
   DREAM_MAX_MESSAGES?: string;
   DREAM_MAX_RUNS?: string;
   DREAM_MAX_TOKENS?: string;
@@ -109,6 +135,8 @@ export interface Env {
   GITHUB_DAILY_TOKEN?: string;
   EMPTY_MEMORY_MIN_CHARS?: string;
   MESSAGES_RETENTION_DAYS?: string;
+  CHAT_ARCHIVE_ENABLED?: string;
+  CHAT_ARCHIVE_RETENTION_DAYS?: string;
   ENABLE_MEMORY_FILTER?: string;
   ENABLE_MEMORY_RERANKER?: string;
   MEMORY_RERANKER_MODEL?: string;
@@ -141,7 +169,16 @@ export interface DreamRunQueueMessage {
   force: boolean;
 }
 
-export type QueueMessage = RetentionQueueMessage | DreamRunQueueMessage | import("./gateway/record").GatewayExchange;
+export interface RollingWindowQueueMessage {
+  type: "rolling_window";
+  namespace: string;
+}
+
+export type QueueMessage =
+  | RetentionQueueMessage
+  | DreamRunQueueMessage
+  | RollingWindowQueueMessage
+  | import("./gateway/record").GatewayExchange;
 
 export type Scope =
   | "chat:proxy"
@@ -225,6 +262,7 @@ export interface Conversation {
 }
 
 export interface MessageRecord {
+  capture_kind?: string | null;
   id: string;
   conversation_id: string;
   namespace: string;
@@ -239,6 +277,7 @@ export interface MessageRecord {
 export type MemoryVersionStatus = "current" | "superseded" | "under_review";
 
 export interface MemoryRecord {
+  provenance?: string | null;
   id: string;
   namespace: string;
   type: string;
@@ -254,6 +293,7 @@ export interface MemoryRecord {
   vector_id: string | null;
   last_recalled_at: string | null;
   recall_count: number;
+  injection_count?: number;
   created_at: string;
   updated_at: string;
   expires_at: string | null;
@@ -277,12 +317,14 @@ export interface MemoryLifecycleRow {
   superseded_by_id: string | null;
   review_reason: string | null;
   valid_as_of: string | null;
+  valid_until?: string | null;
   last_seen_at: string | null;
   seen_count: number;
   last_injected_at: string | null;
 }
 
 export interface MemoryApiRecord {
+  provenance?: import("./memory/provenance").MemoryProvenance;
   id: string;
   namespace: string;
   type: string;
@@ -298,6 +340,7 @@ export interface MemoryApiRecord {
   vector_id: string | null;
   last_recalled_at: string | null;
   recall_count: number;
+  injection_count?: number;
   created_at: string;
   updated_at: string;
   expires_at: string | null;
@@ -308,6 +351,7 @@ export interface MemoryApiRecord {
   superseded_by_id?: string | null;
   review_reason?: string | null;
   valid_as_of?: string | null;
+  valid_until?: string | null;
   last_seen_at?: string | null;
   seen_count?: number;
   last_injected_at?: string | null;
@@ -317,6 +361,7 @@ export interface MemoryApiRecord {
   // --- LMC-5 E 轴 (memories 本体 0011，可选 additive) ---
   authored_by?: string | null;
   response_tendency?: string | null;
+  current_state?: { status: "outdated"; by: string; as_of: string };
 }
 
 // LMC-5 Y 轴: relation 边类型

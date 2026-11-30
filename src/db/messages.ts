@@ -1,3 +1,5 @@
+import { ARCHIVE_MAX_MESSAGE_CHARS, archiveWriteStatements } from "./chatArchive";
+import { chatContentText } from "../memory/transfer/chatParse";
 import { insertMessageFts } from "../memory/fts";
 import type { MessageRecord, OpenAIChatMessage, TokenUsage } from "../types";
 import { sha256Hex } from "../utils/hash";
@@ -158,28 +160,35 @@ export async function saveAssistantMessage(
   return id;
 }
 
+/** Resolve caller-supplied citations in the authorized space, within the D1 parameter limit. */
+export async function retainedMessageIds(db: D1Database, namespace: string, requested: string[]): Promise<string[]> {
+  return (await getMessagesByIds(db, {namespace, ids: [...new Set(requested)].slice(0, 90)})).map(m => m.id);
+}
+
 export async function getMessagesByIds(
   db: D1Database,
   input: { namespace: string; ids: string[] }
 ): Promise<MessageRecord[]> {
   if (input.ids.length === 0) return [];
 
-  const placeholders = input.ids.map(() => "?").join(", ");
+  const ids = [...new Set(input.ids)];
+  // Drive the join from the requested IDs so ORDER BY cannot scan the space's time index.
   const result = await db
     .prepare(
-      `SELECT id, conversation_id, namespace, role, content, source, created_at, seq
-       FROM messages
-       WHERE namespace = ? AND id IN (${placeholders})
+      `SELECT id, conversation_id, namespace, role, content, source, created_at, seq, capture_kind
+       FROM (SELECT value AS requested_id FROM json_each(?)) requested
+       CROSS JOIN messages ON messages.id = requested.requested_id
+       WHERE messages.namespace = ?
        ORDER BY ${MESSAGE_ORDER_SQL}`
     )
-    .bind(input.namespace, ...input.ids)
+    .bind(JSON.stringify(ids), input.namespace)
     .all<MessageRecord>();
   const rows = result.results ?? [];
 
   // 导入的旧聊天不在 messages 里 (那里 7 天就删)，候选和记忆挂的是 imsg_ 开头的 id，到 imported_messages 找。
   // 看出处、clef 审、助手用 MCP 看候选都走这里，所以导入的原话处处都查得到。
   const found = new Set(rows.map((row) => row.id));
-  const importedIds = input.ids.filter((id) => !found.has(id) && id.startsWith(IMPORTED_MESSAGE_PREFIX));
+  const importedIds = ids.filter((id) => !found.has(id) && id.startsWith(IMPORTED_MESSAGE_PREFIX));
   if (importedIds.length === 0) return rows;
   return [...rows, ...(await getImportedMessagesByIds(db, { namespace: input.namespace, ids: importedIds }))];
 }
@@ -216,7 +225,7 @@ export async function listMessagesByNamespace(
   afterCreatedAt: string | null,
   limit: number
 ): Promise<MessageRecord[]> {
-  let sql = `SELECT id, conversation_id, namespace, role, content, source, created_at, seq
+  let sql = `SELECT id, conversation_id, namespace, role, content, source, created_at, seq, capture_kind
              FROM messages
              WHERE namespace = ? AND role IN ('user', 'assistant')`;
   const binds: unknown[] = [namespace];
@@ -264,7 +273,7 @@ export async function listMessagesByNamespaceInRange(
     limit: number;
   }
 ): Promise<MessageRecord[]> {
-  let sql = `SELECT id, conversation_id, namespace, role, content, source, created_at, seq
+  let sql = `SELECT id, conversation_id, namespace, role, content, source, created_at, seq, capture_kind
              FROM messages
              WHERE namespace = ?
                AND role IN ('user', 'assistant')
@@ -281,18 +290,6 @@ export async function listMessagesByNamespaceInRange(
 
 // log_conversation 去重：同一对话里已经存过的 (role, 正文) 不再存第二遍，同一批里重复的也只留一条。
 // 正文按 saveIngestMessages 落库时的同一套清洗比较，空白差异不算不同。
-/**
- * 删一句原话（后台首页「今天的对话」的删除键）：报错、乱码、突然拒答这种不想留的。
- * 全文索引一起删，夜里整理、写日记和召回原话都不会再读到它。
- */
-export async function deleteMessage(db: D1Database, input: { namespace: string; id: string }): Promise<boolean> {
-  const [deleted] = await db.batch([
-    db.prepare("DELETE FROM messages WHERE namespace = ? AND id = ?").bind(input.namespace, input.id),
-    db.prepare("DELETE FROM message_fts WHERE namespace = ? AND message_id = ?").bind(input.namespace, input.id)
-  ]);
-  return (deleted?.meta?.changes ?? 0) > 0;
-}
-
 export async function filterUnsavedMessages(
   db: D1Database,
   input: { namespace: string; conversationId: string; messages: OpenAIChatMessage[] }
@@ -319,6 +316,7 @@ export async function saveIngestMessages(
     namespace: string;
     source: string;
     messages: OpenAIChatMessage[];
+    archive?: boolean;
   }
 ): Promise<string[]> {
   const ids: string[] = [];
@@ -331,7 +329,8 @@ export async function saveIngestMessages(
     const id = newId("msg");
     ids.push(id);
 
-    await db
+    const createdAt = nowIso();
+    const write = db
       .prepare(
         `INSERT INTO messages (
           id, conversation_id, namespace, role, content, source, stream, created_at, seq
@@ -345,10 +344,17 @@ export async function saveIngestMessages(
         content,
         input.source,
         0,
-        nowIso(),
+        createdAt,
         seq
-      )
-      .run();
+      );
+    const visible = input.archive ? cleanMessageText(chatContentText(message.content)) : "";
+    if (visible && visible.length <= ARCHIVE_MAX_MESSAGE_CHARS && (message.role === "user" || message.role === "assistant")) {
+      const archive = await archiveWriteStatements(db, input.namespace, [{ id, conversation_id: input.conversationId,
+        role: message.role, content: visible, source: input.source, created_at: createdAt, position: Date.parse(createdAt) }]);
+      await db.batch([write, ...archive]);
+    } else {
+      await write.run();
+    }
     await insertMessageFts(db, { namespace: input.namespace, messageId: id, content });
     seq += 1;
   }

@@ -205,10 +205,172 @@ test("chat, streaming: translated chunks, usage on request, and the request is r
   const body = openai()[0].body;
   assert.equal(body.instructions, "You are kind.");
   assert.deepEqual(body.input, [{ role: "user", content: "hi" }]);
-  assert.deepEqual(body.reasoning, { effort: "low" });
+  assert.deepEqual(body.reasoning, { effort: "low", summary: "auto" });
   for (const gone of ["messages", "temperature", "max_tokens", "top_p", "user", "seed", "stop", "stream_options"]) assert.ok(!(gone in body), gone);
   assert.equal(body.store, false);
   assert.equal(body.stream, true);
+});
+
+test("chat requests reasoning summaries when effort is enabled, including upstream output in both response modes", async () => {
+  await signIn();
+  answer = body => {
+    const summary = body.reasoning?.summary === "auto";
+    return sseResponse([
+      { type: "response.created", response: { id: "resp_summary" } },
+      ...(summary ? [{ type: "response.reasoning_summary_text.delta", output_index: 0, delta: "Checked the calculation." },
+        { type: "response.output_item.done", output_index: 1, item: { type: "reasoning", summary: [{ type: "summary_text", text: "Checked the calculation." }] } }] : []),
+      ...textEvents("2562")
+    ]);
+  };
+  const streamed = chunks(await (await chat({ stream: true, reasoning_effort: "medium" })).text());
+  assert.equal(streamed.map(part => part.choices[0]?.delta?.reasoning_content ?? "").join(""), "Checked the calculation.");
+  const finished = await (await chat({ stream: false, reasoning_effort: "medium" })).json() as any;
+  assert.equal(finished.choices[0].message.reasoning_content, "Checked the calculation.");
+  for (const effort of ["none", "minimal"]) {
+    await (await chat({ stream: false, reasoning_effort: effort })).text();
+    assert.deepEqual(openai().at(-1)?.body.reasoning, { effort });
+  }
+  await (await chat({ stream: false })).text();
+  assert.equal(openai().at(-1)?.body.reasoning, undefined);
+});
+
+test("GPT-6.2 Chat requests summaries with default effort, while explicit controls and native Responses remain unchanged", async () => {
+  await signIn();
+  answer = body => sseResponse([
+    ...(body.reasoning?.summary === "auto" ? [{ type: "response.reasoning_summary_text.delta", output_index: 1, delta: "Summary." },
+      { type: "response.output_item.done", output_index: 1, item: { type: "reasoning", summary: [{ type: "summary_text", text: "Summary." }] } }] : []),
+    ...textEvents("ok")
+  ]);
+  for (const model of ["chatgpt/gpt-6.2-sol", "chatgpt/gpt-6.2-astra"]) {
+    const streamed = chunks(await (await chat({ model, stream: true })).text());
+    assert.equal(streamed.map(part => part.choices[0]?.delta?.reasoning_content ?? "").join(""), "Summary.");
+    assert.deepEqual(openai().at(-1)?.body.reasoning, { summary: "auto" });
+    const result = await (await chat({ model, stream: false })).json() as any;
+    assert.equal(result.choices[0].message.reasoning_content, "Summary.");
+    for (const effort of ["none", "minimal"]) {
+      await (await chat({ model, stream: false, reasoning_effort: effort })).text();
+      assert.deepEqual(openai().at(-1)?.body.reasoning, { effort });
+    }
+  }
+  const native = toChatGptRequest({ input: "hi", reasoning: { effort: "low" } }, "responses", "gpt-6.2-sol").body;
+  assert.deepEqual(native.reasoning, { effort: "low" });
+});
+
+test("GPT-6.2 translated system prompts lead the cacheable input; native Responses instructions remain request-scoped", () => {
+  for (const slug of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.2-sol-2026-11-18"]) {
+    for (const protocol of ["chat", "messages"] as const) {
+      const payload = protocol === "chat"
+        ? { messages: [{ role: "system", content: "Stable policy." }, { role: "developer", content: "More rules." }, { role: "user", content: "hi" }] }
+        : { system: "Stable policy.\n\nMore rules.", messages: [{ role: "user", content: "hi" }] };
+      const before = structuredClone(payload);
+      const body = toChatGptRequest(payload, protocol, slug).body;
+      assert.equal(body.instructions, undefined);
+      assert.deepEqual(body.input[0], { role: "developer", content: "Stable policy.\n\nMore rules." });
+      assert.equal(body.input[1].role, "user");
+      assert.deepEqual(payload, before);
+    }
+  }
+  const native = toChatGptRequest({ input: "hi", instructions: "This turn only." }, "responses", "gpt-6.2-sol").body;
+  assert.equal(native.instructions, "This turn only.");
+  assert.deepEqual(native.input, [{ role: "user", content: "hi" }]);
+  const older = toChatGptRequest({ messages: [{ role: "system", content: "rules" }, { role: "user", content: "hi" }] }, "chat", "gpt-6.1-sol").body;
+  assert.equal(older.instructions, "rules");
+});
+
+test("Responses cache controls and diagnostic comparisons reach the plan with content breakpoints intact", async () => {
+  await signIn();
+  const input = [{ role: "developer", content: [{ type: "input_text", text: "Stable policy.", prompt_cache_breakpoint: { mode: "explicit" } }] },
+    { role: "user", content: "hi" }];
+  const options = { mode: "implicit", ttl: "30m", comparison_response_id: "resp_baseline" };
+  const diagnostics = { type: "cache_hit" };
+  answer = () => sseResponse([{ type: "response.completed", response: { id: "resp_cache", status: "completed", output: [], prompt_cache_diagnostics: diagnostics } }]);
+  for (const stream of [true, false]) {
+    const reply = await responses({ stream, input, prompt_cache_options: options });
+    assert.equal(reply.status, 200);
+    assert.deepEqual(openai().at(-1)?.body.prompt_cache_options, options);
+    assert.deepEqual(openai().at(-1)?.body.input, input);
+    if (stream) assert.match(await reply.text(), /"prompt_cache_diagnostics":\{"type":"cache_hit"\}/);
+    else assert.deepEqual((await reply.json() as any).prompt_cache_diagnostics, diagnostics);
+  }
+});
+
+test("cache writes survive Chat and Messages translation without double-counting input", async () => {
+  await signIn();
+  const usage = { input_tokens: 3000, output_tokens: 20, total_tokens: 3020,
+    input_tokens_details: { cached_tokens: 1024, cache_write_tokens: 1536, cache_write_tokens_details: { ttl_30m_tokens: 1536, ttl_12h_tokens: 0 } } };
+  answer = () => sseResponse(textEvents("ok", usage));
+  for (const stream of [true, false]) {
+    const reply = await chat({ stream, stream_options: { include_usage: true } });
+    const mapped = stream ? chunks(await reply.text()).at(-1).usage : (await reply.json() as any).usage;
+    assert.equal(mapped.prompt_tokens, 3000);
+    assert.deepEqual(mapped.prompt_tokens_details, usage.input_tokens_details);
+    const message = await post("/v1/messages", { model: "chatgpt/gpt-test", max_tokens: 100, stream, messages: [{ role: "user", content: "hi" }] });
+    const mappedMessage = stream
+      ? (await message.text()).split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6))).find(event => event.type === "message_delta").usage
+      : (await message.json() as any).usage;
+    assert.deepEqual(mappedMessage, { input_tokens: 440, output_tokens: 20, cache_creation_input_tokens: 1536, cache_read_input_tokens: 1024 });
+  }
+});
+
+test("plan cache affinity is stable across protocols and isolated by identity and session", async () => {
+  await signIn();
+  const send = async (path: string, body: any, header = "x-aelios-session-id", session = "sdk-session-1") => {
+    const reply = await post(path, { model: "chatgpt/gpt-6.2-sol", stream: false, ...body }, { [header]: session });
+    assert.equal(reply.status, 200); await reply.text();
+    return need(openai().at(-1));
+  };
+  const first = await send("/v1/chat/completions", { messages: [{ role: "user", content: "hi" }] });
+  const key = first.headers["session-id"];
+  assert.match(key, /^[a-f0-9]{64}$/);
+  assert.equal(first.body.prompt_cache_key, key);
+  assert.notEqual(key, "sdk-session-1");
+  for (const [path, body] of [
+    ["/v1/chat/completions", { messages: [{ role: "user", content: "different suffix" }] }],
+    ["/v1/responses", { input: "hi" }],
+    ["/v1/messages", { max_tokens: 100, messages: [{ role: "user", content: "hi" }] }]
+  ] as const) {
+    const call = await send(path, body);
+    assert.equal(call.headers["session-id"], key);
+    assert.equal(call.body.prompt_cache_key, key);
+  }
+  const codex = await send("/v1/responses", { input: "hi" }, "session-id");
+  assert.equal(codex.headers["session-id"], key);
+  const second = await send("/v1/responses", { input: "hi" }, "x-aelios-session-id", "sdk-session-2");
+  assert.notEqual(second.headers["session-id"], key);
+  env.GATEWAY_CONFIG = JSON.stringify({ version: 3, identities: [identity(), { ...identity(), slug: "other", namespace: "other-space" }] });
+  invalidateSettingsCache();
+  const other = await send("/other/v1/responses", { input: "hi" });
+  assert.notEqual(other.headers["session-id"], key);
+});
+
+test("cache key hints are scoped without a session header, and unhinted clients retain their request shape", async () => {
+  await signIn();
+  await (await responses({ stream: false, prompt_cache_key: "client-cache-key" })).text();
+  const keyed = need(openai().at(-1));
+  assert.equal(keyed.headers["session-id"], keyed.body.prompt_cache_key);
+  assert.notEqual(keyed.body.prompt_cache_key, "client-cache-key");
+  await (await responses({ stream: false })).text();
+  assert.equal(openai().at(-1)?.headers["session-id"], undefined);
+  assert.equal(openai().at(-1)?.body.prompt_cache_key, undefined);
+});
+
+test("cache affinity survives OAuth retries without forwarding caller auth or Codex internal headers", async () => {
+  await signIn({ refreshedAgo: 120_000 });
+  answer = (_body, _headers, nth) => nth === 1
+    ? Response.json({ error: { message: "expired", code: "invalid_token" } }, { status: 401 })
+    : sseResponse(textEvents("ok"));
+  const reply = await post("/v1/responses", { model: "chatgpt/gpt-6.2-sol", input: "hi", stream: false }, {
+    "x-aelios-session-id": "same-session", "x-openai-internal-codex-responses-lite": "true", "x-codex-turn-state": "untrusted-state"
+  });
+  assert.equal(reply.status, 200); await reply.text();
+  assert.equal(openai().length, 2);
+  for (const call of openai()) {
+    assert.equal(call.headers["session-id"], openai()[0].headers["session-id"]);
+    assert.equal(call.body.prompt_cache_key, call.headers["session-id"]);
+    assert.equal(call.headers["x-openai-internal-codex-responses-lite"], undefined);
+    assert.equal(call.headers["x-codex-turn-state"], undefined);
+    assert.notEqual(call.headers.authorization, "Bearer owner-key");
+  }
 });
 
 test("chat without include_usage sends no usage chunk", async () => {
@@ -792,6 +954,53 @@ test("memory recall reaches ChatGPT on the last user message in all three protoc
   }
 });
 
+test("GPT-6.2 Chat recall stays outside input and leaves the next turn's prefix intact", async () => {
+  await signIn();
+  const model = "chatgpt/gpt-6.2-sol";
+  setConfig(true, [model]);
+  precious("partner-a", "喜欢 Cloudflare");
+  precious("partner-b", "other identity private memory");
+  const history = [{ role: "system", content: "Stable policy." }, { role: "user", content: "我们喜欢什么？" }];
+  const first = await chat({ model, stream: false, messages: history });
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get("x-aelios-memory"), "injected");
+  const initial = openai().at(-1)?.body;
+  assert.ok(initial);
+  assert.deepEqual(initial.input, [{ role: "developer", content: "Stable policy." }, history[1]]);
+  assert.match(initial.instructions, /喜欢 Cloudflare/);
+  assert.match(initial.instructions, /reference data/);
+  assert.doesNotMatch(JSON.stringify(initial), /other identity private memory/);
+  await first.json();
+  await Promise.all(pending);
+
+  const messages = [...history, { role: "assistant", content: "Hello there" }, { role: "user", content: "继续。" }];
+  const next = await chat({ model, stream: false, messages });
+  assert.equal(next.status, 200);
+  assert.deepEqual(openai().at(-1)?.body.input.slice(0, initial.input.length), initial.input);
+  await next.json();
+  await Promise.all(pending);
+});
+
+test("older ChatGPT GPT models keep their leading instructions and get recall after the user input", async () => {
+  await signIn();
+  const model = "chatgpt/gpt-6.1-sol";
+  setConfig(true, [model]);
+  precious("partner-a", "喜欢 Cloudflare");
+  const reply = await chat({ model, stream: false, messages: [{ role: "system", content: "Stable policy." },
+    { role: "user", content: "我们喜欢什么？" }] });
+  assert.equal(reply.status, 200);
+  assert.equal(reply.headers.get("x-aelios-memory"), "injected");
+  const call = openai().at(-1);
+  assert.ok(call);
+  const { body } = call;
+  assert.equal(body.instructions, "Stable policy.");
+  assert.deepEqual(body.input[0], { role: "user", content: "我们喜欢什么？" });
+  assert.equal(body.input[1].role, "developer");
+  assert.match(body.input[1].content, /喜欢 Cloudflare/);
+  await reply.json();
+  await Promise.all(pending);
+});
+
 test("only a main model carries memory: the same question on a model outside the list is sent as it came", async () => {
   await signIn();
   precious("partner-a", "喜欢 Cloudflare");
@@ -869,7 +1078,7 @@ test("an unsupported field is learned per model, and never for the fields that c
   answer = () => sseResponse(textEvents("ok"));
   const other = await post("/v1/chat/completions", { model: "chatgpt/gpt-two", messages: [{ role: "user", content: "hi" }], reasoning_effort: "high", stream: false });
   assert.equal(other.status, 200);
-  assert.deepEqual(openai()[0].body.reasoning, { effort: "high" }, "what one model refused is still sent to another");
+  assert.deepEqual(openai()[0].body.reasoning, { effort: "high", summary: "auto" }, "what one model refused is still sent to another");
   answer = () => new Response(JSON.stringify({ error: { code: "subscription_sharing_unsupported_capability", param: "tools", message: "no" } }), { status: 400 });
   asked = [];
   const tools = [{ type: "function", function: { name: "f", parameters: {} } }];

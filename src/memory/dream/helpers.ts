@@ -1,3 +1,5 @@
+import { readScopedDecision } from "../currentState/scopeKey";
+import { isExplicitMemory } from "../provenance";
 import { finishDreamRun, insertDreamRun } from "../../db/dreamRuns";
 import type { DreamRunTrigger } from "../../db/dreamRuns";
 import { listMemoriesPage } from "../../db/memories";
@@ -27,22 +29,29 @@ import { isV2Enabled } from "../v2/recall";
 import { cleanMessageText } from "../../utils/sanitize";
 import { formatChatMaterial } from "../chatMaterial";
 import { speakerLabel } from "../speakers";
+import { normalizeValidityDate } from "../validity";
 
 export interface DigestMemoryUpdate {
   target_id: string;
+  source_message_ids?: string[];
   content?: string;
   type?: string;
   importance?: number;
   confidence?: number;
   tags?: string[];
+  valid_from?: string;
+  valid_until?: string;
 }
 
 export interface DigestMemoryDelete {
   target_id: string;
+  source_message_ids?: string[];
   reason?: string;
 }
 
 export interface DailyDigestResult {
+  decisions?: ExtractedMemory[];
+  source_message_ids?: string[];
   date?: string;
   title?: string;
   summary?: string;
@@ -92,6 +101,7 @@ export type DailyDigestSkipReason =
   | "dream_disabled"
   | "already_done"
   | "no_messages"
+  | "inbox_claimed"
   | "missing_model"
   | "model_error"
   | "model_timeout"
@@ -132,6 +142,8 @@ export type DailyDigestRunOptions = {
   trigger?: DreamRunTrigger;
   /** Internal durable-job identity; never accepted directly from an API request. */
   runId?: string;
+  /** Absolute wall-clock deadline for model calls in a background invocation. */
+  deadlineAt?: number;
 };
 
 export interface DigestModelCallResult {
@@ -153,9 +165,11 @@ export function normalizeExtractedMemory(value: unknown): ExtractedMemory | null
     content,
     importance: clampScore(raw.importance, 0.7),
     confidence: clampScore(raw.confidence, 0.82),
-    tags: readStringArray(raw.tags),
+    tags: Array.isArray(raw.tags) ? readStringArray(raw.tags) : undefined,
     source_message_ids: readStringArray(raw.source_message_ids),
-    fact_key: typeof raw.fact_key === "string" && raw.fact_key.trim() ? raw.fact_key.trim() : undefined
+    fact_key: typeof raw.fact_key === "string" && raw.fact_key.trim() ? raw.fact_key.trim() : undefined,
+    valid_from: normalizeValidityDate(raw.valid_from) ?? undefined,
+    valid_until: normalizeValidityDate(raw.valid_until) ?? undefined
   };
 }
 
@@ -182,11 +196,14 @@ export function normalizeDigestResult(value: unknown): DailyDigestResult {
         return [
           {
             target_id: targetId,
+            ...(Array.isArray(record.source_message_ids) ? {source_message_ids: readStringArray(record.source_message_ids)} : {}),
             content: readString(record.content) ?? undefined,
             type: readString(record.type) ?? undefined,
             importance: typeof record.importance === "number" ? clampScore(record.importance, 0.7) : undefined,
             confidence: typeof record.confidence === "number" ? clampScore(record.confidence, 0.82) : undefined,
-            tags: Array.isArray(record.tags) ? readStringArray(record.tags) : undefined
+            tags: Array.isArray(record.tags) ? readStringArray(record.tags) : undefined,
+            valid_from: normalizeValidityDate(record.valid_from) ?? undefined,
+            valid_until: normalizeValidityDate(record.valid_until) ?? undefined
           }
         ];
       })
@@ -197,11 +214,20 @@ export function normalizeDigestResult(value: unknown): DailyDigestResult {
         if (!item || typeof item !== "object" || Array.isArray(item)) return [];
         const record = item as Record<string, unknown>;
         const targetId = readString(record.target_id);
-        return targetId ? [{ target_id: targetId, reason: readString(record.reason) ?? undefined }] : [];
+        return targetId ? [{ target_id: targetId, ...(Array.isArray(record.source_message_ids) ? {source_message_ids: readStringArray(record.source_message_ids)} : {}), reason: readString(record.reason) ?? undefined }] : [];
       })
     : undefined;
 
+  const decisions = Array.isArray(raw.decisions) ? raw.decisions.flatMap(item => {
+    const normalized = normalizeExtractedMemory(item);
+    const record = item as Record<string,unknown> | null;
+    const decision = readScopedDecision(record?.decision);
+    if (!decision || !normalized || !record || record.attributed_role !== "user") return [];
+    return [{...normalized, decision, attributed_role:"user" as const,evidence_quote:readString(record.evidence_quote) ?? undefined}];
+  }) : undefined;
   return {
+    ...(decisions ? {decisions} : {}),
+    source_message_ids: readStringArray(raw.source_message_ids),
     date: readString(raw.date) ?? undefined,
     title: readString(raw.title) ?? undefined,
     summary: readString(raw.summary) ?? undefined,
@@ -285,6 +311,7 @@ export async function resolveWorldFactTarget(
   if (!existing || existing.namespace !== input.namespace || existing.status !== "active") return null;
   const lifecycleRows = await fetchMemoryLifecycleRows(env.DB, [existing.id]);
   const factKey = lifecycleRows[0]?.fact_key ?? null;
+  if (isExplicitMemory(existing)) return null;
   if (!isWorldFactMemory({ type: existing.type, factKey })) return null;
   return { type: existing.type, factKey };
 }

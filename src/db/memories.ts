@@ -1,11 +1,13 @@
+import { MONTHLY_MERGE_REASON, type MemoryProvenance } from "../memory/provenance";
 import type { MemoryLifecycleRow, MemoryRecord } from "../types";
-import { deleteFtsRow, searchFtsIds, upsertMemoryFts } from "../memory/fts";
+import { deleteFtsRow, insertMemoryFts, searchFtsIds, upsertMemoryFts } from "../memory/fts";
 import { lexicalHitScore } from "../memory/queryShape";
 import { saveMemoryRevision } from "./v2/revisions";
 import { newId } from "../utils/ids";
 import { nowIso } from "../utils/time";
 
 export interface CreateMemoryInput {
+  provenance?: MemoryProvenance;
   namespace: string;
   type: string;
   content: string;
@@ -28,15 +30,69 @@ export interface ListMemoryFilters {
   status?: string;
   limit: number;
   offset?: number;
+  cursor?: string | null;
 }
 
 export interface ListMemoryPage {
   records: MemoryRecord[];
   hasMore: boolean;
   nextOffset: number | null;
+  nextCursor: string | null;
+}
+
+export interface MemoryListCursor {
+  pinned: number;
+  importance: number;
+  updated_at: string;
+  id: string;
+}
+
+const MEMORY_CURSOR_PREFIX = "k1:";
+
+function toBase64Url(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function fromBase64Url(encoded: string): string | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(encoded)) return null;
+  const padded = encoded.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((encoded.length + 3) % 4);
+  try {
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+export function encodeMemoryCursor(record: Pick<MemoryRecord, "pinned" | "importance" | "updated_at" | "id">): string {
+  return `${MEMORY_CURSOR_PREFIX}${toBase64Url(JSON.stringify([record.pinned, record.importance, record.updated_at, record.id]))}`;
+}
+
+export function decodeMemoryCursor(raw: string | null | undefined): MemoryListCursor | null {
+  if (!raw?.startsWith(MEMORY_CURSOR_PREFIX)) return null;
+  const decoded = fromBase64Url(raw.slice(MEMORY_CURSOR_PREFIX.length));
+  if (!decoded) return null;
+  try {
+    const parsed = JSON.parse(decoded) as unknown;
+    if (!Array.isArray(parsed) || parsed.length !== 4) return null;
+    const [pinned, importance, updatedAt, id] = parsed;
+    if (typeof pinned !== "number" || !Number.isFinite(pinned)) return null;
+    if (typeof importance !== "number" || !Number.isFinite(importance)) return null;
+    if (typeof updatedAt !== "string" || !updatedAt) return null;
+    if (typeof id !== "string" || !id) return null;
+    return { pinned, importance, updated_at: updatedAt, id };
+  } catch {
+    return null;
+  }
 }
 
 export interface UpdateMemoryInput {
+  provenance?: MemoryProvenance;
   type?: string;
   content?: string;
   summary?: string | null;
@@ -65,6 +121,7 @@ export async function createMemory(db: D1Database, input: CreateMemoryInput): Pr
     pinned: input.pinned ? 1 : 0,
     tags: JSON.stringify(input.tags ?? []),
     source: input.source ?? null,
+    provenance: JSON.stringify(input.provenance) ?? null,
     source_message_ids: JSON.stringify(input.sourceMessageIds ?? []),
     vector_id: vectorId,
     last_recalled_at: null,
@@ -78,8 +135,8 @@ export async function createMemory(db: D1Database, input: CreateMemoryInput): Pr
     .prepare(
       `INSERT INTO memories (
         id, namespace, type, content, summary, importance, confidence, status,
-        pinned, tags, source, source_message_ids, vector_id, created_at, updated_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        pinned, tags, source, source_message_ids, vector_id, created_at, updated_at, expires_at, provenance
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .bind(
       record.id,
@@ -97,11 +154,11 @@ export async function createMemory(db: D1Database, input: CreateMemoryInput): Pr
       record.vector_id,
       record.created_at,
       record.updated_at,
-      record.expires_at
+      record.expires_at, record.provenance ?? null
     )
     .run();
 
-  await upsertMemoryFts(db, { namespace: record.namespace, memoryId: record.id, content: record.content });
+  await insertMemoryFts(db, { namespace: record.namespace, memoryId: record.id, content: record.content });
   return record;
 }
 
@@ -119,10 +176,19 @@ export async function listMemoriesPage(db: D1Database, filters: ListMemoryFilter
     binds.push(filters.status);
   }
 
+  const decodedCursor = filters.cursor ? decodeMemoryCursor(filters.cursor) : null;
   const offset = Math.max(Math.floor(filters.offset ?? 0), 0);
   const limit = Math.max(Math.floor(filters.limit), 1);
-  sql += " ORDER BY pinned DESC, importance DESC, updated_at DESC LIMIT ? OFFSET ?";
-  binds.push(limit + 1, offset);
+
+  if (decodedCursor) {
+    sql += " AND (pinned, importance, updated_at, id) < (?, ?, ?, ?)";
+    binds.push(decodedCursor.pinned, decodedCursor.importance, decodedCursor.updated_at, decodedCursor.id);
+    sql += " ORDER BY pinned DESC, importance DESC, updated_at DESC, id DESC LIMIT ?";
+    binds.push(limit + 1);
+  } else {
+    sql += " ORDER BY pinned DESC, importance DESC, updated_at DESC, id DESC LIMIT ? OFFSET ?";
+    binds.push(limit + 1, offset);
+  }
 
   const result = await db
     .prepare(sql)
@@ -131,11 +197,14 @@ export async function listMemoriesPage(db: D1Database, filters: ListMemoryFilter
 
   const rows = result.results ?? [];
   const records = rows.slice(0, limit);
+  const hasMore = rows.length > limit;
+  const lastRecord = records.length > 0 ? records[records.length - 1] : null;
 
   return {
     records,
-    hasMore: rows.length > limit,
-    nextOffset: rows.length > limit ? offset + records.length : null
+    hasMore,
+    nextOffset: !decodedCursor && hasMore ? offset + records.length : null,
+    nextCursor: hasMore && lastRecord ? encodeMemoryCursor(lastRecord) : null
   };
 }
 
@@ -159,6 +228,8 @@ export async function getMemoryById(
 // D1 hard limit is 100 bound params. namespace takes 1 slot; keep id batches at 90
 // so total binds (1 + N) stay under the limit with headroom.
 const FETCH_BY_IDS_BATCH_SIZE = 90;
+/** D1 每条查询的绑定参数上限。 */
+const D1_MAX_BOUND_PARAMETERS = 100;
 
 export async function fetchMemoriesByIds(
   db: D1Database,
@@ -195,6 +266,7 @@ type MemoryLifecycleJoinRow = MemoryRecord & {
   lc_superseded_by_id: string | null;
   lc_review_reason: string | null;
   lc_valid_as_of: string | null;
+  lc_valid_until: string | null;
   lc_last_seen_at: string | null;
   lc_seen_count: number | null;
   lc_last_injected_at: string | null;
@@ -209,6 +281,7 @@ function toMemoryWithLifecycle(row: MemoryLifecycleJoinRow): MemoryWithLifecycle
     lc_superseded_by_id,
     lc_review_reason,
     lc_valid_as_of,
+    lc_valid_until,
     lc_last_seen_at,
     lc_seen_count,
     lc_last_injected_at,
@@ -226,6 +299,7 @@ function toMemoryWithLifecycle(row: MemoryLifecycleJoinRow): MemoryWithLifecycle
           superseded_by_id: lc_superseded_by_id,
           review_reason: lc_review_reason,
           valid_as_of: lc_valid_as_of,
+          valid_until: lc_valid_until,
           last_seen_at: lc_last_seen_at,
           seen_count: lc_seen_count ?? 0,
           last_injected_at: lc_last_injected_at
@@ -257,6 +331,7 @@ export async function fetchMemoriesWithLifecycleByIds(
           lc.superseded_by_id AS lc_superseded_by_id,
           lc.review_reason AS lc_review_reason,
           lc.valid_as_of AS lc_valid_as_of,
+          lc.valid_until AS lc_valid_until,
           lc.last_seen_at AS lc_last_seen_at,
           lc.seen_count AS lc_seen_count,
           lc.last_injected_at AS lc_last_injected_at
@@ -281,15 +356,13 @@ export async function updateMemory(
     revision?: { by?: string | null; reason?: string | null };
   }
 ): Promise<MemoryRecord | null> {
-  if (input.patch.content !== undefined) {
-    await saveMemoryRevision(db, {
+  const contentChanged = input.patch.content !== undefined && await saveMemoryRevision(db, {
       namespace: input.namespace,
       memoryId: input.id,
       nextContent: input.patch.content,
       replacedBy: input.revision?.by ?? null,
       reason: input.revision?.reason ?? "edit"
     });
-  }
   const assignments: string[] = [];
   const binds: unknown[] = [];
 
@@ -299,14 +372,17 @@ export async function updateMemory(
   }
 
   if (input.patch.type !== undefined) set("type", input.patch.type);
-  if (input.patch.content !== undefined) set("content", input.patch.content);
+  if (input.patch.content !== undefined) {
+    set("content", input.patch.content);
+    if (contentChanged) set("provenance", JSON.stringify(input.patch.provenance) ?? null);
+  }
   if (input.patch.summary !== undefined) set("summary", input.patch.summary);
   if (input.patch.importance !== undefined) set("importance", input.patch.importance);
   if (input.patch.confidence !== undefined) set("confidence", input.patch.confidence);
   if (input.patch.status !== undefined) set("status", input.patch.status);
   if (input.patch.pinned !== undefined) set("pinned", input.patch.pinned ? 1 : 0);
   if (input.patch.tags !== undefined) set("tags", JSON.stringify(input.patch.tags));
-  if (input.patch.sourceMessageIds !== undefined) set("source_message_ids", JSON.stringify(input.patch.sourceMessageIds));
+  if (input.patch.sourceMessageIds !== undefined || contentChanged) set("source_message_ids", JSON.stringify(input.patch.sourceMessageIds ?? []));
   if (input.patch.expiresAt !== undefined) set("expires_at", input.patch.expiresAt);
 
   if (assignments.length === 0) {
@@ -362,6 +438,7 @@ export async function searchMemoriesByText(
     limit: number;
     includeHistory?: boolean;
     tokens?: string[];
+    now?: number;
   }
 ): Promise<Array<MemoryRecord & { score: number }>> {
   const query = input.query.trim().replace(/\s+/g, " ").slice(0, 500);
@@ -371,12 +448,19 @@ export async function searchMemoriesByText(
   let sql: string;
   if (input.includeHistory) {
     sql =
-      "SELECT * FROM memories WHERE namespace = ? AND (status = 'active' OR status = 'superseded')";
+      `SELECT * FROM memories WHERE namespace = ? AND (status IN ('active', 'superseded') OR
+        (status='archived' AND EXISTS (SELECT 1 FROM memory_lifecycle WHERE memory_id=memories.id
+          AND review_reason IN ('valid_until_elapsed', '${MONTHLY_MERGE_REASON}')))) `;
   } else {
     sql =
       "SELECT * FROM memories WHERE namespace = ? AND status = 'active' AND (version_status IS NULL OR version_status != 'superseded')";
   }
   const binds: unknown[] = [input.namespace];
+  if (!input.includeHistory && input.now !== undefined) {
+    sql += ` AND NOT EXISTS (SELECT 1 FROM memory_lifecycle WHERE memory_id=memories.id
+      AND julianday(valid_until) <= julianday(?))`;
+    binds.push(new Date(input.now).toISOString());
+  }
 
   const likeClauses: string[] = [];
   const likeBinds: unknown[] = [];
@@ -393,59 +477,49 @@ export async function searchMemoriesByText(
   const ftsIds = tokens.length > 0
     ? await searchFtsIds(db, "memory_fts", "memory_id", { namespace: input.namespace, tokens, limit: input.limit })
     : [];
-  // SQL placeholders and bind values must stay in the same order.
-  // Previous code put `id IN (...)` first in SQL but appended IDs after LIKE binds.
-  if (ftsIds.length > 0) {
-    sql += ` AND (id IN (${ftsIds.map(() => "?").join(", ")})`;
-    binds.push(...ftsIds);
-    if (likeClauses.length > 0) {
-      sql += ` OR (${likeClauses.join(" OR ")})`;
-      binds.push(...likeBinds);
-    }
-    sql += ")";
-  } else if (likeClauses.length > 0) {
-    sql += ` AND (${likeClauses.join(" OR ")})`;
-    binds.push(...likeBinds);
-  }
+  const typeClause = input.types && input.types.length > 0 ? ` AND type IN (${input.types.map(() => "?").join(", ")})` : "";
+  const typeBinds = input.types && input.types.length > 0 ? input.types : [];
+  const order = " ORDER BY pinned DESC, importance DESC, updated_at DESC LIMIT ?";
+  const run = async (where: string, whereBinds: unknown[]) =>
+    (await db.prepare(sql + where + typeClause + order).bind(...binds, ...whereBinds, ...typeBinds, input.limit).all<MemoryRecord>())
+      .results ?? [];
 
-  if (input.types && input.types.length > 0) {
-    sql += ` AND type IN (${input.types.map(() => "?").join(", ")})`;
-    binds.push(...input.types);
-  }
-
-  sql += " ORDER BY pinned DESC, importance DESC, updated_at DESC LIMIT ?";
-  binds.push(input.limit);
-
-  let result: D1Result<MemoryRecord>;
+  let records: MemoryRecord[];
   try {
-    result = await db
-      .prepare(sql)
-      .bind(...binds)
-      .all<MemoryRecord>();
+    // D1 每条查询最多 100 个绑定参数。全文命中的 id 放得下就一条查询；放不下 (召回放宽候选池时)
+    // 就把 LIKE 条件和 id 分批各查一次，合起来按同样的顺序取前 limit 条——结果和一条 OR 查询相同。
+    const fixed = binds.length + typeBinds.length + 1;
+    if (ftsIds.length === 0) {
+      records = likeClauses.length > 0 ? await run(` AND (${likeClauses.join(" OR ")})`, likeBinds) : await run("", []);
+    } else if (fixed + likeBinds.length + ftsIds.length <= D1_MAX_BOUND_PARAMETERS) {
+      // SQL placeholders and bind values must stay in the same order.
+      const like = likeClauses.length > 0 ? ` OR (${likeClauses.join(" OR ")})` : "";
+      records = await run(` AND (id IN (${ftsIds.map(() => "?").join(", ")})${like})`, [...ftsIds, ...likeBinds]);
+    } else {
+      const parts: MemoryRecord[][] = [];
+      if (likeClauses.length > 0) parts.push(await run(` AND (${likeClauses.join(" OR ")})`, likeBinds));
+      const chunk = Math.max(1, D1_MAX_BOUND_PARAMETERS - fixed);
+      for (let index = 0; index < ftsIds.length; index += chunk) {
+        const ids = ftsIds.slice(index, index + chunk);
+        parts.push(await run(` AND id IN (${ids.map(() => "?").join(", ")})`, ids));
+      }
+      const byId = new Map<string, MemoryRecord>();
+      for (const row of parts.flat()) byId.set(row.id, row);
+      records = [...byId.values()]
+        .sort((a, b) =>
+          Number(b.pinned ?? 0) - Number(a.pinned ?? 0) ||
+          Number(b.importance ?? 0) - Number(a.importance ?? 0) ||
+          String(b.updated_at ?? "").localeCompare(String(a.updated_at ?? ""))
+        )
+        .slice(0, input.limit);
+    }
   } catch (error) {
     console.error("text memory search failed", error);
     return [];
   }
 
-  return (result.results ?? []).map((record) => ({
+  return records.map((record) => ({
     ...record,
     score: lexicalHitScore(`${record.content}\n${record.summary ?? ""}`, query, tokens)
   }));
-}
-
-export async function markMemoriesRecalled(
-  db: D1Database,
-  input: { namespace: string; ids: string[] }
-): Promise<void> {
-  if (input.ids.length === 0) return;
-
-  const placeholders = input.ids.map(() => "?").join(", ");
-  await db
-    .prepare(
-      `UPDATE memories
-       SET last_recalled_at = ?, recall_count = recall_count + 1
-       WHERE namespace = ? AND id IN (${placeholders})`
-    )
-    .bind(nowIso(), input.namespace, ...input.ids)
-    .run();
 }

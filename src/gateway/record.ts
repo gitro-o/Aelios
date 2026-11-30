@@ -1,10 +1,11 @@
+import { archiveWriteStatements, chatArchiveEnabled, type ArchiveMessage } from "../db/chatArchive";
 import type { Env } from "../types";
 import { insertMessageFts } from "../memory/fts";
 import { captureRememberNow } from "../memory/rememberNow";
 import { sha256Hex } from "../utils/hash";
 import { getSseData, splitSseEvents } from "../utils/sseParser";
 import { cleanMessageText } from "../utils/sanitize";
-import { CodeFilter, isSpeechTool, replaceCodeIn } from "./coding";
+import { CodeFilter, isSpeechTool, replaceCodeIn, stripCodeContent } from "./coding";
 import { identityNamespace, object, type Identity, type Protocol } from "./config";
 import { canonical, inputItems, visibleText, type Body, type Turn } from "./protocol";
 
@@ -12,10 +13,13 @@ import { canonical, inputItems, visibleText, type Body, type Turn } from "./prot
 const TEXT_LIMIT = 8000;
 /** A streamed tool call's arguments are held up to this much (8,000 characters even when \u-escaped). */
 const TOOL_ARGS_LIMIT = 64000;
+const RESPONSE_TOOL_TYPES = new Set(["function_call", "custom_tool_call"]);
+
 export interface GatewayExchange {
   type: "gateway_exchange";
   id: string;
   userId: string;
+  injectionTurnId?: string;
   namespace: string;
   profile: string;
   conversationId: string;
@@ -23,7 +27,9 @@ export interface GatewayExchange {
   kind: Turn["kind"];
   userText: string;
   assistantText: string;
+  captureKind?: "visible" | "includes_tool";
   model: string;
+  requestedModel?: string;
   provider: string;
   httpStatus: number;
   completion: "complete" | "incomplete" | "failed" | "truncated";
@@ -42,9 +48,11 @@ export async function prepareExchange(request: Request, body: Body, identity: Id
   const userId = `gw_user_${await sha256Hex(canonical([scope, protocol, prefix]))}`;
   const id = `gw_req_${await sha256Hex(canonical([scope, protocol, turn.kind, body,
     request.headers.get("x-aelios-request-id") || ""]))}`;
-  return { type: "gateway_exchange", id, userId, namespace, profile: identity.slug,
+  const turnHint = request.headers.get("x-aelios-request-id")?.trim();
+  const injectionTurnId = turnHint ? `gw_turn_${await sha256Hex(canonical([scope, protocol, turnHint]))}` : userId;
+  return { type: "gateway_exchange", id, userId, injectionTurnId, namespace, profile: identity.slug,
     conversationId, protocol, kind: turn.kind, userText: turn.text.slice(0, TEXT_LIMIT), assistantText: "",
-    model: "", provider: "", httpStatus: 0, completion: turn.text.length > TEXT_LIMIT ? "truncated" : "incomplete",
+    model: "", requestedModel: body.model, provider: "", httpStatus: 0, completion: turn.text.length > TEXT_LIMIT ? "truncated" : "incomplete",
     createdAt: new Date().toISOString(), stream: body.stream === true };
 }
 
@@ -62,21 +70,26 @@ export async function persistExchange(env: Env, e: GatewayExchange): Promise<voi
       e.model, e.provider, e.httpStatus, e.completion, e.createdAt)];
   // Auxiliary tasks and incomplete outputs never become relationship memories.
   const added: Array<{ index: number; id: string; content: string }> = [];
+  const archive: ArchiveMessage[] = [];
+  const shouldArchive = chatArchiveEnabled(env);
   if (e.kind !== "auxiliary") {
     statements.push(env.DB.prepare("INSERT OR IGNORE INTO conversations (id, namespace, created_at, updated_at) VALUES (?, ?, ?, ?)")
       .bind(e.conversationId, e.namespace, e.createdAt, e.createdAt));
-    const addMessage = (id: string, role: string, content: string, seq: number) => {
+    const addMessage = (id: string, role: ArchiveMessage["role"], content: string, seq: number) => {
       added.push({ index: statements.length, id, content });
+      if (shouldArchive) archive.push({ id, role, content, conversation_id: e.conversationId,
+        source: `gateway:${e.profile}`, created_at: e.createdAt, position: Date.parse(e.createdAt) });
       statements.push(env.DB.prepare(`INSERT OR IGNORE INTO messages
       (id, conversation_id, namespace, role, content, source, client_message_hash, upstream_model,
-       upstream_provider, request_model, stream, finish_reason, created_at, seq)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+       upstream_provider, request_model, stream, finish_reason, created_at, seq, capture_kind)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .bind(id, e.conversationId, e.namespace, role, content, `gateway:${e.profile}`, id,
-        e.model, e.provider, e.profile, e.stream ? 1 : 0, e.completion, e.createdAt, seq));
+      e.model, e.provider, e.requestedModel ?? e.profile, e.stream ? 1 : 0, e.completion, e.createdAt, seq, role === "assistant" ? e.captureKind ?? null : "visible"));
     };
     if (e.kind === "human" && e.userText && e.completion !== "truncated") addMessage(e.userId, "user", e.userText, 0);
     if (e.completion === "complete" && spoken) addMessage(`${e.id}:assistant`, "assistant", spoken, 1);
   }
+  if (archive.length) statements.push(...await archiveWriteStatements(env.DB, e.namespace, archive));
   const results = await env.DB.batch(statements);
   // Index only rows this batch actually inserted. An ignored insert means the row (and its
   // FTS entry) already exists: the user line was usually captured on the request path by
@@ -131,7 +144,7 @@ export async function persistHumanUtterance(
        upstream_provider, request_model, stream, finish_reason, created_at, seq)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .bind(e.userId, e.conversationId, e.namespace, "user", e.userText, `gateway:${e.profile}`, e.userId,
-        e.model, e.provider, e.profile, e.stream ? 1 : 0, e.completion, e.createdAt, 0)
+        e.model, e.provider, e.requestedModel ?? e.profile, e.stream ? 1 : 0, e.completion, e.createdAt, 0)
   ]);
   // A client retry of the same turn hits the existing row, which is already indexed.
   const indexed = (inserted?.meta?.changes ?? 0) > 0 && await insertMessageFts(env.DB, {
@@ -192,7 +205,8 @@ export class OutputCollector {
   truncated = false;
   /** The output outgrew what the gateway buffers, so part of it was never seen. */
   overflow = false;
-  /** Coding mode only: work tool calls (left out of `text`), and the speech tool calls on their own. */
+  hasRecordedTool = false;
+  /** Filtered work calls and the speech kept when a reply contains them. */
   workCalls = 0;
   spoken = "";
   spokenTruncated = false;
@@ -202,10 +216,10 @@ export class OutputCollector {
   private pending = new Map<number, ToolBuffer>();
   private chatTools = new Map<number, ToolBuffer>();
   private sealed = false;
-  /** Coding mode only: code blocks become [code] as the text streams in, before the cap. */
+  /** Code blocks become [code] as the text streams in, before the cap. */
   private filter: CodeFilter | null;
-  constructor(readonly protocol: Protocol, readonly coding = false) {
-    this.filter = coding ? new CodeFilter(text => this.keep(text)) : null;
+  constructor(readonly protocol: Protocol, readonly filterCode = false) {
+    this.filter = filterCode ? new CodeFilter(text => this.keep(text)) : null;
   }
   private append(text: unknown): void {
     if (typeof text !== "string") return;
@@ -216,17 +230,19 @@ export class OutputCollector {
     if (this.text.length + text.length > TEXT_LIMIT) this.truncated = true;
     this.text = (this.text + text).slice(0, TEXT_LIMIT);
   }
+  private appendSpoken(text: string): void {
+    if (!text) return;
+    const spoken = this.spoken ? `${this.spoken}\n${text}` : text;
+    if (spoken.length > TEXT_LIMIT) this.spokenTruncated = true;
+    this.spoken = spoken.slice(0, TEXT_LIMIT);
+  }
   private appendTool(name: string, input: unknown, clipped = false): void {
-    // A coding agent's work tools carry code: count them, never keep their arguments.
-    if (this.coding && !isSpeechTool(String(name || ""))) { this.workCalls += 1; return; }
-    const line = formatToolCall(name, this.coding ? replaceCodeIn(coerceToolInput(input)) : input);
+    if (this.filterCode && !isSpeechTool(String(name || ""))) { this.workCalls += 1; return; }
+    const line = formatToolCall(name, this.filterCode ? replaceCodeIn(coerceToolInput(input)) : input);
     if (!line) return;
-    if (clipped) { this.truncated = true; if (this.coding) this.spokenTruncated = true; }
-    if (this.coding) {
-      const spoken = this.spoken ? `${this.spoken}\n${line}` : line;
-      if (spoken.length > TEXT_LIMIT) this.spokenTruncated = true;
-      this.spoken = spoken.slice(0, TEXT_LIMIT);
-    }
+    this.hasRecordedTool = true;
+    if (clipped) { this.truncated = true; if (this.filterCode) this.spokenTruncated = true; }
+    if (this.filterCode) this.appendSpoken(line);
     this.filter?.end();
     if (this.text && !this.text.endsWith("\n")) this.keep("\n");
     this.keep(`${line}\n`);
@@ -265,10 +281,19 @@ export class OutputCollector {
       }
       this.complete = !!data.stop_reason && !["max_tokens", "refusal"].includes(data.stop_reason);
     } else {
-      for (const item of data.output || []) {
+      const items: unknown[] = Array.isArray(data.output) ? data.output : [];
+      const lastWork = this.filterCode ? items.reduce<number>((last, item, index) =>
+        object(item) && RESPONSE_TOOL_TYPES.has(item.type) && !isSpeechTool(String(item.name || "")) ? index : last, -1) : -1;
+      for (const [index, item] of items.entries()) {
         if (!object(item)) continue;
-        if (item.type === "message" && item.role === "assistant") this.append(visibleText(item.content));
-        if (item.type === "function_call" || item.type === "custom_tool_call") {
+        if (item.type === "message" && item.role === "assistant") {
+          const text = visibleText(item.content);
+          this.append(text);
+          if (lastWork >= 0 && (item.phase === "final_answer" || (item.phase == null && index > lastWork))) {
+            this.appendSpoken(stripCodeContent(cleanMessageText(text)));
+          }
+        }
+        if (RESPONSE_TOOL_TYPES.has(item.type)) {
           this.appendTool(item.name, item.arguments ?? item.input);
         }
       }
@@ -324,8 +349,7 @@ export class OutputCollector {
       if (data.type === "response.function_call_arguments.delta" && typeof data.delta === "string") {
         this.notePending(typeof data.output_index === "number" ? data.output_index : 0, "", data.delta);
       }
-      if (data.type === "response.output_item.added" && object(data.item) &&
-          (data.item.type === "function_call" || data.item.type === "custom_tool_call")) {
+      if (data.type === "response.output_item.added" && object(data.item) && RESPONSE_TOOL_TYPES.has(data.item.type)) {
         this.notePending(typeof data.output_index === "number" ? data.output_index : 0, data.item.name || "tool",
           typeof data.item.arguments === "string" ? data.item.arguments : "");
       }
@@ -351,16 +375,17 @@ export class OutputCollector {
     this.filter?.end();
     if (this.sealed) return;
     this.sealed = true;
-    this.text = cleanMessageText(this.text);
     this.spoken = cleanMessageText(this.spoken);
+    const text = cleanMessageText(this.text);
+    this.text = this.filterCode ? stripCodeContent(text) || this.spoken : text;
   }
 }
 
 export function observeResponse(upstream: Response, protocol: Protocol, ctx: ExecutionContext,
-  onFinish: (collector: OutputCollector, interrupted: boolean) => Promise<void>, coding = false): Response {
+  onFinish: (collector: OutputCollector, interrupted: boolean) => Promise<void>, filterCode = false): Response {
   if (!upstream.body) return upstream;
   const reader = upstream.body.getReader();
-  const collector = new OutputCollector(protocol, coding);
+  const collector = new OutputCollector(protocol, filterCode);
   const sse = upstream.headers.get("content-type")?.includes("text/event-stream");
   const decoder = new TextDecoder();
   let json = "";
