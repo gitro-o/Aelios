@@ -27,6 +27,8 @@ export interface CreateMemoryInput {
 export interface ListMemoryFilters {
   namespace: string;
   type?: string;
+  /** 不要这一类 (列表默认把世界知识分开时用)。和 type 同时给时以 type 为准。 */
+  excludeType?: string;
   status?: string;
   limit: number;
   offset?: number;
@@ -169,6 +171,9 @@ export async function listMemoriesPage(db: D1Database, filters: ListMemoryFilter
   if (filters.type) {
     sql += " AND type = ?";
     binds.push(filters.type);
+  } else if (filters.excludeType) {
+    sql += " AND type <> ?";
+    binds.push(filters.excludeType);
   }
 
   if (filters.status) {
@@ -425,8 +430,21 @@ export async function softDeleteMemory(
   });
 }
 
+const D1_MAX_LIKE_PATTERN_BYTES = 50;
+
 function escapeLike(value: string): string {
   return value.replace(/[\\%_]/g, "\\$&");
+}
+
+function addSubstringClause(columns: string[], value: string, clauses: string[], binds: unknown[]): void {
+  const pattern = `%${escapeLike(value)}%`;
+  const useLike = new TextEncoder().encode(pattern).length <= D1_MAX_LIKE_PATTERN_BYTES;
+  // D1 rejects long LIKE patterns. instr still matches the full literal substring.
+  const conditions = columns.map((column) => useLike
+    ? `${column} LIKE ? ESCAPE '\\'`
+    : `instr(lower(${column}), lower(?)) > 0`);
+  clauses.push(`(${conditions.join(" OR ")})`);
+  binds.push(...columns.map(() => useLike ? pattern : value));
 }
 
 export async function searchMemoriesByText(
@@ -465,14 +483,10 @@ export async function searchMemoriesByText(
   const likeClauses: string[] = [];
   const likeBinds: unknown[] = [];
   if (query.length >= 2) {
-    const like = `%${escapeLike(query)}%`;
-    likeClauses.push("(content LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' OR type LIKE ? ESCAPE '\\')");
-    likeBinds.push(like, like, like, like);
+    addSubstringClause(["content", "summary", "tags", "type"], query, likeClauses, likeBinds);
   }
   for (const token of tokens) {
-    const like = `%${escapeLike(token)}%`;
-    likeClauses.push("(content LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\')");
-    likeBinds.push(like, like);
+    addSubstringClause(["content", "summary"], token, likeClauses, likeBinds);
   }
   const ftsIds = tokens.length > 0
     ? await searchFtsIds(db, "memory_fts", "memory_id", { namespace: input.namespace, tokens, limit: input.limit })

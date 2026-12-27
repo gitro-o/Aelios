@@ -4,7 +4,7 @@ import type { Scope } from "../../../types";
 import { newId } from "../../../utils/ids";
 import { readBoolean } from "../../../utils/request";
 import { chatArchiveEnabled, readChatArchiveAround, searchChatArchive } from "../../../db/chatArchive";
-import { HANDOFF_GUIDE, handoffRevision, readHandoff, validateHandoff, writeHandoff } from "../../../db/v2/handoff";
+import { HANDOFF_GUIDE, HANDOFF_MAX, handoffRevision, readHandoff, validateHandoff, writeHandoff } from "../../../db/v2/handoff";
 import { getOrCreateConversation } from "../../../db/conversations";
 import { listMemoriesPage } from "../../../db/memories";
 import { filterUnsavedMessages, saveIngestMessages } from "../../../db/messages";
@@ -15,8 +15,10 @@ import {
   getDailyLog,
   getNotebookPage,
   getWeeklyLog,
+  journalSummary,
   listNotebookPages,
   markPreciousInjected,
+  NOTEBOOK_CONTENT_MAX,
   type NotebookPageSummary,
   writeNotebookPage
 } from "../../../db/v2";
@@ -27,7 +29,9 @@ import { withImpressionDisclaimer } from "../../../memory/impression";
 import { getIsoWeekLabelForDateLabel } from "../../../memory/weeklyRollup";
 import { traceMemorySource } from "../../../memory/memorySource";
 import { getYesterdayDateLabel } from "../../../memory/dreamDates";
+import { WORLD_FACT_TYPE } from "../../../memory/canonicalTypes";
 import type { Env, KeyProfile } from "../../../types";
+import { cleanMemoryField, cleanMemoryWrite } from "../../../utils/sanitize";
 import { formatDateLabel } from "../../../utils/time";
 import {
   readMessages,
@@ -46,11 +50,28 @@ function notebookNamesLine(pages: NotebookPageSummary[]): string | null {
   return `Notebook pages (open one with notebook): ${names}${more}.`;
 }
 
+// 手记只给条数和最近一条的日期，不带正文：想看就自己用 journal 翻或搜。
+function journalLine(summary: { count: number; latest: string | null }): string | null {
+  if (summary.count === 0) return null;
+  return `Journal: ${summary.count} ${summary.count === 1 ? "entry" : "entries"}, latest dated ${summary.latest} (list or search with journal).`;
+}
+
 async function missingPageNote(db: D1Database, namespace: string, name: string): Promise<string> {
   const names = (await listNotebookPages(db, { namespace })).map((page) => page.name);
   return names.length > 0
     ? `There is no page named "${name}". Pages: ${names.join(", ")}.`
     : `There is no page named "${name}". The notebook is empty.`;
+}
+
+const squashName = (name: string) => name.replace(/\s+/g, " ").trim();
+
+// Pages named before the memory gate keep their stored name (with "<system…" or hidden characters in it) while list
+// shows it cleaned. When the cleaned name finds nothing, take the page whose stored name cleans to the same name.
+async function resolveNotebookName(db: D1Database, namespace: string, name: string): Promise<string> {
+  if (await getNotebookPage(db, { namespace, name })) return name;
+  const wanted = squashName(name);
+  const legacy = (await listNotebookPages(db, { namespace })).find((page) => squashName(cleanMemoryField(page.name)) === wanted);
+  return legacy?.name ?? name;
 }
 
 async function callNotebook(
@@ -63,8 +84,11 @@ async function callNotebook(
     const pages = await listNotebookPages(db, { namespace });
     return textToolResult({ data: pages.map((page) => ({ name: page.name, size: page.size, updated_at: page.updated_at })) });
   }
-  const name = readString(args.name);
-  if (!name) return toolError("name is required");
+  // Page names come back in list, wake_up and error notes; the same cleaning on every lookup keeps them addressable.
+  const rawName = readString(args.name);
+  const cleanedName = rawName && cleanMemoryField(rawName);
+  if (!cleanedName) return toolError("name is required");
+  const name = await resolveNotebookName(db, namespace, cleanedName);
 
   if (action === "read") {
     const page = await getNotebookPage(db, { namespace, name });
@@ -77,7 +101,9 @@ async function callNotebook(
     return textToolResult({ data: { name, deleted: true } });
   }
 
-  const content = readString(args.content);
+  // Rough length check first (a code point is at most two UTF-16 units); the exact limit is checked after cleaning.
+  const raw = readString(args.content);
+  const content = raw && cleanMemoryWrite(raw, 2 * NOTEBOOK_CONTENT_MAX);
   if (!content) return toolError("content is required");
   const write = action === "write" ? writeNotebookPage : appendNotebookPage;
   const { page, created } = await write(db, { namespace, name, content });
@@ -97,9 +123,9 @@ export async function handleCoreTool(
     if (!hasScope(profile, "memory:read")) return toolError("Missing memory:read scope");
     if (!isV2Enabled(env)) return toolError("wake_up requires MEMORY_LIFECYCLE_ENABLED=true");
     const namespace = resolveNamespace(profile, args.namespace);
-    const [pkg, corePage, pages, handoff] = await Promise.all([
+    const [pkg, corePage, pages, handoff, journalCount] = await Promise.all([
       buildBootPackage(env, { namespace }),
-      listMemoriesPage(env.DB, { namespace, status: "active", limit: CORE_MEMORY_LIMIT, offset: 0 }),
+      listMemoriesPage(env.DB, { namespace, status: "active", excludeType: WORLD_FACT_TYPE, limit: CORE_MEMORY_LIMIT, offset: 0 }),
       listNotebookPages(env.DB, { namespace }).catch((error) => {
         console.warn("wake_up: list notebook failed", error);
         return [] as NotebookPageSummary[];
@@ -107,6 +133,10 @@ export async function handleCoreTool(
       readHandoff(env.DB, namespace).catch((error) => {
         console.warn("wake_up: read handoff failed", error);
         return null;
+      }),
+      journalSummary(env.DB, namespace).catch((error) => {
+        console.warn("wake_up: count journal failed", error);
+        return { count: 0, latest: null };
       })
     ]);
     if (pkg.precious.length > 0) {
@@ -115,7 +145,9 @@ export async function handleCoreTool(
     // 置顶优先、再按重要度的前几条：官端用户日记常是空的，开场至少知道这个人是谁。
     const core = corePage.records.map((record) => ({ id: record.id, type: record.type, content: record.content }));
     const notebook = notebookNamesLine(pages);
-    return textToolResult({ data: { how_to_use: MEMORY_GUIDE, core, ...pkg, ...(notebook ? { notebook } : {}), ...(handoff && handoff.content !== null ? { handoff } : {}) } });
+    const journal = journalLine(journalCount);
+    return textToolResult({ data: { how_to_use: MEMORY_GUIDE, core, ...pkg, ...(notebook ? { notebook } : {}),
+      ...(journal ? { journal } : {}), ...(handoff && handoff.content !== null ? { handoff } : {}) } });
   }
 
   if (name === "handoff") {
@@ -126,8 +158,10 @@ export async function handleCoreTool(
     const namespace = resolveNamespace(profile, args.namespace);
     try {
       if (action === "read") return textToolResult({ data: await readHandoff(env.DB, namespace), writing_guide: HANDOFF_GUIDE });
+      const content = action === "delete" ? null : validateHandoff(typeof args.content === "string"
+        ? cleanMemoryWrite(args.content, 2 * HANDOFF_MAX) : args.content);
       return textToolResult({ data: await writeHandoff(env.DB, {
-        namespace, content: action === "delete" ? null : validateHandoff(args.content),
+        namespace, content,
         expectedRevision: handoffRevision(args.expected_revision), source: "mcp"
       }) });
     } catch (error) {

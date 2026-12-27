@@ -1,5 +1,9 @@
 import type { Env } from "../types";
+import { classifyProvider, isGoogleAiStudioUpstream } from "../proxy/resolveModel";
+import type { GeminiRequestExtras } from "../gemini/types";
+import { callGeminiNativeUpstream, extractGeminiNativeModel, geminiNativeEndpointUrl, isGeminiNativeEnabled } from "../gemini/upstream";
 import { GATEWAY_HOST_RE, gatewayInAddress, identityNamespace, isMainModel, PATHS, stripAddress, type GatewayConfig, type Identity, type Protocol } from "./config";
+import { isThoughtSignatureError, prepareThoughtSignatures, stripThoughtSignaturesOnError } from "./gemini-signatures";
 import { appendMemory, applyThinkingPolicy, PROTECTED_TOOL_FIELDS, rejectedFieldNames, sanitizeCacheControl, STRIPPABLE_TOOL_FIELDS, stripToolField, THINKING_BINDING_BETA, type Body, type ThinkingFallback } from "./protocol";
 import { normalizeRequest, validateRequest } from "./request";
 import { gptRecallPlacement, placeGptRecall } from "./gpt-recall";
@@ -7,6 +11,9 @@ import { MODEL_PREFIX, RESPONSES_URL } from "../chatgpt/client";
 import { callChatGptUpstream } from "../chatgpt/upstream";
 import { toChatGptRequest } from "../chatgpt/toResponses";
 import { sha256Hex } from "../utils/hash";
+import { logFailedResponse, requestOrigin } from "../utils/upstreamLog";
+
+export { forgetRejectedThoughtSignatures, rejectedThoughtSignatures } from "./gemini-signatures";
 
 const ACCOUNT_RE = /^[a-f0-9]{32}$/i;
 const REST_HOST_RE =
@@ -101,9 +108,10 @@ export interface UpstreamRoute {
   /**
    * Provider endpoints carry the CF token as cf-aig-authorization (BYOK); bearer elsewhere.
    * "rest" is the AI REST API: the token as bearer, and the gateway, when one is named, as cf-aig-gateway-id.
-   * "chatgpt" is the owner's ChatGPT plan: it has its own token, and the CF token never goes there.
+   * "chatgpt" uses the owner's ChatGPT plan. "google-api-key" uses the Worker secret for direct Google calls.
    */
-  auth: "bearer" | "cf-aig" | "rest" | "chatgpt";
+  auth: "bearer" | "cf-aig" | "rest" | "chatgpt" | "google-api-key";
+  transport?: "google-native";
   /** REST only: the gateway to name in cf-aig-gateway-id; null lets CF use the account's default gateway. */
   gateway?: string | null;
   /** REST only: the provider endpoint to use instead when REST cannot take the call (see restRefused). */
@@ -146,7 +154,19 @@ export function anthropicClaude(name: string): string {
  *    (`/v1/messages`; custom providers mount without the v1, and openai's responses drops it per CF docs).
  *    REST's /ai/v1/responses rewrites the response id, which a client continuing by previous_response_id needs.
  */
-export function routeFor(resolved: ResolvedUpstream, protocol: Protocol, model: string): UpstreamRoute {
+export function routeFor(resolved: ResolvedUpstream, protocol: Protocol, model: string,
+  options?: { geminiNative?: boolean; stream?: boolean }): UpstreamRoute {
+  if (options?.geminiNative && protocol === "chat") {
+    const direct = !resolved.accountId && isGoogleAiStudioUpstream(resolved.base);
+    if ((resolved.accountId || direct) && classifyProvider(model, { upstreamAddress: direct ? resolved.base : undefined }) === "google-native") {
+      const nativeModel = extractGeminiNativeModel(model);
+      if (!/^gemini(?:-[a-z0-9._-]+)?$/i.test(nativeModel)) {
+        throw new UpstreamRouteError("Use a Gemini model ID from Google AI Studio.");
+      }
+      return { url: geminiNativeEndpointUrl(resolved, nativeModel, options.stream === true), model: nativeModel,
+        auth: direct ? "google-api-key" : "cf-aig", transport: "google-native" };
+    }
+  }
   if (!resolved.accountId) return { url: `${resolved.base}/${PATHS[protocol]}`, model, auth: "bearer" };
   const gw = gatewayBase(resolved.accountId, resolved.gatewayId ?? ACCOUNT_DEFAULT_GATEWAY);
   if (protocol === "chat") return { url: `${gw}/compat/chat/completions`, model, auth: "bearer" };
@@ -212,11 +232,12 @@ const providerOf = (model: string) => model.slice(0, Math.max(0, model.indexOf("
 const restLearned = { token: false, models: new Set<string>() };
 export function forgetRestRefusals(): void { restLearned.token = false; restLearned.models.clear(); unknownProviders.clear(); }
 
-/** The CF token the way the route takes it; whatever another route had set is cleared first. */
+/** Set the credential for the selected route after clearing the previous route's auth headers. */
 function setRouteAuth(headers: Headers, route: UpstreamRoute, token: string | undefined): void {
-  for (const name of ["authorization", "cf-aig-authorization", "cf-aig-gateway-id"]) headers.delete(name);
+  for (const name of ["authorization", "cf-aig-authorization", "cf-aig-gateway-id", "x-goog-api-key"]) headers.delete(name);
   if (route.auth === "cf-aig") headers.set("cf-aig-authorization", `Bearer ${token}`);
   else if (route.auth === "bearer" || route.auth === "rest") headers.set("authorization", `Bearer ${token}`);
+  else if (route.auth === "google-api-key" && token) headers.set("x-goog-api-key", token);
   if (route.auth === "rest" && route.gateway) headers.set("cf-aig-gateway-id", route.gateway);
 }
 
@@ -230,32 +251,60 @@ export interface PreparedRequest { route: UpstreamRoute; headers: Headers; body:
   chatgptScope?: string;
   /** Client thinking and beta header before the automatic binding policy. */
   thinkingFallback?: ThinkingFallback;
+  geminiExtras?: GeminiRequestExtras;
 }
+
+// Retain these chat extensions only for the adapter that translates them.
+function readGeminiExtras(body: Body): GeminiRequestExtras {
+  const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+  const topK = finite(body.top_k) ? body.top_k : body.topK;
+  return {
+    topK: finite(topK) ? topK : undefined,
+    topP: finite(body.topP) ? body.topP : undefined,
+    reasoning: body.reasoning
+  };
+}
+
 export function prepareGatewayRequest(env: Env, config: GatewayConfig, identity: Identity,
   protocol: Protocol, original: Request, body: Body): PreparedRequest {
   const token = env.CLOUDFLARE_API_TOKEN;
   const chatgpt = chatGptRoute(body.model);
-  if (!chatgpt && !token) throw new Error("Missing Worker secret CLOUDFLARE_API_TOKEN");
-  const planned = chatgpt ?? routeFor(resolveUpstream(env, config), protocol, body.model);
+  const geminiNative = protocol === "chat" && isGeminiNativeEnabled(env);
+  if (!chatgpt && !geminiNative && !token) throw new Error("Missing Worker secret CLOUDFLARE_API_TOKEN");
+  const planned = chatgpt ?? routeFor(resolveUpstream(env, config), protocol, body.model, { geminiNative, stream: body.stream === true });
+  let credential = token;
+  if (planned.auth === "google-api-key") {
+    credential = env.GEMINI_API_KEY?.trim();
+    if (!credential) throw new Error("Missing Worker secret GEMINI_API_KEY");
+  } else if (!chatgpt && !credential) throw new Error("Missing Worker secret CLOUDFLARE_API_TOKEN");
   // Once REST has turned the token or this model down in this isolate, go straight to the provider endpoint.
   const known = planned.fallback && (restLearned.token || restLearned.models.has(planned.model)) ? planned.fallback : planned;
-  const route = unknownProviders.has(providerOf(body.model)) ? unifiedRoute(known, protocol, body.model) ?? known : known;
+  const route = known.transport !== "google-native" && unknownProviders.has(providerOf(body.model))
+    ? unifiedRoute(known, protocol, body.model) ?? known : known;
   const headers = new Headers({
     "content-type": "application/json",
     accept: body.stream ? "text/event-stream" : "application/json"
   });
-  setRouteAuth(headers, route, token);
-  // Copied for every route: request validation reads the caller's betas (interleaved thinking and the like). The
-  // ChatGPT route builds its own headers for OpenAI, so none of these are forwarded there.
-  for (const name of ["anthropic-version", "anthropic-beta", "openai-beta", "x-stainless-helper-method"]) {
-    const value = original.headers.get(name);
-    if (value) headers.set(name, value);
+  setRouteAuth(headers, route, credential);
+  // Validation needs the caller's protocol betas. The Gemini route uses its own API format.
+  if (route.transport !== "google-native") {
+    for (const name of ["anthropic-version", "anthropic-beta", "openai-beta", "x-stainless-helper-method"]) {
+      const value = original.headers.get(name);
+      if (value) headers.set(name, value);
+    }
   }
   if (protocol === "messages" && !headers.has("anthropic-version")) headers.set("anthropic-version", "2023-06-01");
+  const geminiExtras = route.transport === "google-native" ? readGeminiExtras(body) : undefined;
   const normalized = normalizeRequest(body, protocol);
   const out = normalized.body;
+  const removed = geminiExtras ? normalized.removed.filter(field => {
+    if (field === "top_k" || field === "topK") return geminiExtras.topK === undefined;
+    if (field === "topP") return geminiExtras.topP === undefined;
+    if (field === "reasoning") return geminiExtras.reasoning === undefined;
+    return true;
+  }) : normalized.removed;
   out.model = route.model;
-  const autoBinding = !refusedThinkingBinding.has(thinkingBindingKey(route)) &&
+  const autoBinding = !refusedThinkingBinding.has(routeModelKey(route)) &&
     (nativeAnthropic(route) || /claude/i.test(route.model) || /claude/i.test(body.model));
   const thinkingFallback = !chatgpt && isMainModel(identity, body.model)
     ? applyThinkingPolicy(out, identity, protocol, headers, autoBinding)
@@ -265,7 +314,8 @@ export function prepareGatewayRequest(env: Env, config: GatewayConfig, identity:
   validateRequest(out, protocol, headers);
   // A request ChatGPT plan usage cannot take is the caller's 400, found before recall or recording spends anything.
   if (chatgpt) toChatGptRequest(out, protocol, route.model);
-  return { route, headers, body: out, removed: normalized.removed, requestedModel: body.model,
+  return { route, headers, body: out, removed, requestedModel: body.model,
+    ...(geminiExtras ? { geminiExtras } : {}),
     ...(chatgpt ? { chatgptScope: JSON.stringify([identityNamespace(identity), identity.slug]) } : {}),
     ...(thinkingFallback ? { thinkingFallback } : {}) };
 }
@@ -273,7 +323,7 @@ export function prepareGatewayRequest(env: Env, config: GatewayConfig, identity:
 // controls (Vertex, some relays) answers 400 once; later requests on that route and model are sent
 // with the client's own thinking settings instead of failing first and retrying every time.
 export const refusedThinkingBinding = new Set<string>();
-const thinkingBindingKey = (route: UpstreamRoute) => `${route.url}\n${route.model}`;
+const routeModelKey = (route: UpstreamRoute) => `${route.url}\n${route.model}`;
 
 // Isolate-scope learned capability: Vertex-backed and relay lines answer 400
 // "unrecognizedProperty=<field>" to tool-definition fields they do not know
@@ -302,11 +352,17 @@ function preStrippedToolFields(env: Env): string[] {
   return usable;
 }
 
+/** The failure log line for a non-OK answer from AI Gateway, a relay or Gemini; the response itself is passed on untouched. */
+function logGatewayFailure(response: Response, provider: string, model: string, original: Request, ctx?: ExecutionContext): Promise<void> {
+  return logFailedResponse(response, { provider, model, origin: requestOrigin(original) },
+    ctx ? promise => ctx.waitUntil(promise) : undefined);
+}
+
 export async function callGatewayUpstream(env: Env, protocol: Protocol, original: Request,
   prepared: PreparedRequest, payload: Body, ctx?: ExecutionContext, recall = ""): Promise<Response> {
   let { route } = prepared;
   const { headers } = prepared;
-  let body = payload;
+  let body = protocol === "chat" ? { ...payload } : payload;
   if (recall && route.auth !== "chatgpt") {
     const placement = gptRecallPlacement(prepared.requestedModel, protocol, /^https:\/\/openrouter\.ai\//i.test(route.url));
     body = placement ? placeGptRecall(payload, protocol, placement, recall) : appendMemory(payload, protocol, recall);
@@ -319,12 +375,30 @@ export async function callGatewayUpstream(env: Env, protocol: Protocol, original
     const sessionId = prepared.chatgptScope && typeof hint === "string" && hint.trim()
       ? await sha256Hex(JSON.stringify([prepared.chatgptScope, hint])) : undefined;
     return callChatGptUpstream(env, protocol, original.signal,
-      { model: route.model, requestedModel: prepared.requestedModel, removed: prepared.removed, sessionId, recall }, body,
+      { model: route.model, requestedModel: prepared.requestedModel, removed: prepared.removed, sessionId, recall,
+        origin: requestOrigin(original) }, body,
       ctx ? promise => ctx.waitUntil(promise) : undefined);
+  }
+  if (route.transport === "google-native") {
+    const answered = await callGeminiNativeUpstream(env, route.url, headers, body, {
+      nativeModel: route.model, requestedModel: prepared.requestedModel, stream: body.stream === true,
+      extras: prepared.geminiExtras, signal: original.signal
+    });
+    await logGatewayFailure(answered, "google-ai-studio", route.model, original, ctx);
+    return answered;
   }
   const learned = rejectedToolFields.get(route.url);
   if (learned) for (const field of learned) stripToolField(body, field);
   for (const field of preStrippedToolFields(env)) stripToolField(body, field);
+  // Re-evaluate the original chat history whenever the request goes to another upstream.
+  const chat = protocol === "chat";
+  const messages = chat ? body.messages : undefined;
+  const prepareChat = () => {
+    if (!chat) return;
+    body.messages = messages;
+    prepareThoughtSignatures(routeModelKey(route), body);
+  };
+  prepareChat();
   const send = () => fetch(route.url, {
     method: "POST", headers, body: JSON.stringify(body), signal: original.signal, redirect: "manual"
   });
@@ -352,6 +426,7 @@ export async function callGatewayUpstream(env: Env, protocol: Protocol, original
     route = unified;
     setRouteAuth(headers, route, env.CLOUDFLARE_API_TOKEN);
     body.model = route.model;
+    prepareChat();
     response = await send();
   }
   // A relay names one unknown field per 400, and a client can send several at once
@@ -376,7 +451,7 @@ export async function callGatewayUpstream(env: Env, protocol: Protocol, original
     const { thinking, beta } = prepared.thinkingFallback;
     const detail = await response.clone().text().catch(() => "");
     const refusedBinding = /\b(?:block_binding|prefix_mismatch_behavior)\b/i.test(detail) || detail.includes(THINKING_BINDING_BETA);
-    if (refusedBinding) refusedThinkingBinding.add(thinkingBindingKey(route));
+    if (refusedBinding) refusedThinkingBinding.add(routeModelKey(route));
     if (refusedBinding || thinking === undefined && /thinking/i.test(detail)) {
       if (thinking === undefined) delete body.thinking;
       else body.thinking = thinking;
@@ -386,5 +461,13 @@ export async function callGatewayUpstream(env: Env, protocol: Protocol, original
       response = await send();
     }
   }
+  if (chat && response.status === 400) {
+    const detail = await response.clone().text().catch(() => "");
+    if (isThoughtSignatureError(detail) && stripThoughtSignaturesOnError(routeModelKey(route), body, detail)) {
+      console.log("gateway retried after a Gemini thought signature error", { model: route.model });
+      response = await send();
+    }
+  }
+  await logGatewayFailure(response, providerOf(prepared.requestedModel) || "upstream", route.model, original, ctx);
   return response;
 }

@@ -1,8 +1,9 @@
 import type { AssembledPrompt } from "../assembler/types";
 import { assembledToOpenAIChatMessages } from "../assembler/toOpenAI";
 import { callChatGptChat, isChatGptModel } from "../chatgpt/internal";
-import { ACCOUNT_DEFAULT_GATEWAY, resolveGatewayId } from "../gateway/upstream";
+import { ACCOUNT_DEFAULT_GATEWAY, resolveGatewayId, restBase, unknownProvider } from "../gateway/upstream";
 import type { Env, OpenAIChatRequest, OpenAIChatResponse } from "../types";
+import { logFailedResponse, logUpstreamFailure } from "../utils/upstreamLog";
 
 /** Workers AI models run through the AI binding; their own output default can be as low as 256 tokens. */
 export function isWorkersAiModel(model: string): boolean {
@@ -249,6 +250,10 @@ export async function callOpenAICompat(env: Env, body: OpenAIChatRequest, waitUn
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      // Workers AI errors start with a numeric code ("3036: …"); the code is logged, the text only as its kind,
+      // since a validation error can quote the input.
+      logUpstreamFailure({ provider: "workers-ai", model: workersAiModel, stage: "response", status: 500,
+        code: /^\s*(?:[A-Za-z][\w ]{0,30}:\s*)?(\d{3,6})\b/.exec(message)?.[1] ?? "workers_ai_error", message });
       return new Response(JSON.stringify({ error: { message, type: "workers_ai_error" } }), {
         status: 500,
         headers: { "content-type": "application/json" }
@@ -257,14 +262,40 @@ export async function callOpenAICompat(env: Env, body: OpenAIChatRequest, waitUn
   }
 
   // The gateway the chats use (AI_GATEWAY_ID, or the one a pasted URL names: loadSettings); none named, the account's.
-  if (env.AI) {
-    return env.AI.gateway(resolveGatewayId(env) ?? ACCOUNT_DEFAULT_GATEWAY).run({
-      provider: "compat", endpoint: "chat/completions", headers: {}, query: body
-    }, { signal });
-  }
-  return fetch(getOpenAICompatUrl(env), {
+  const gatewayId = resolveGatewayId(env) ?? ACCOUNT_DEFAULT_GATEWAY;
+  const response = env.AI
+    ? await env.AI.gateway(gatewayId).run({ provider: "compat", endpoint: "chat/completions", headers: {}, query: body }, { signal })
+    : await fetch(getOpenAICompatUrl(env), {
+      method: "POST",
+      headers: buildOpenAICompatHeaders(env),
+      body: JSON.stringify(body),
+      signal
+    });
+  const answered = await onRestIfUnknownProvider(env, body, gatewayId, response, signal);
+  // Background callers (Dream, relations, triggers) often just skip a failed call; this line is where the reason lands.
+  await logFailedResponse(answered, { provider: "ai-gateway", model: body.model }, waitUntil);
+  return answered;
+}
+
+/**
+ * AI Gateway's compat endpoint answers "Invalid provider" for a model Cloudflare sells itself (meta/muse-ember-1.0
+ * and the like), which only the AI REST API serves. The chats already fall back there (gateway/upstream.ts); the
+ * background calls (dream, rolling memory, rollups) do the same here, through the same gateway.
+ */
+async function onRestIfUnknownProvider(env: Env, body: OpenAIChatRequest, gatewayId: string, response: Response,
+  signal?: AbortSignal): Promise<Response> {
+  const account = env.CLOUDFLARE_ACCOUNT_ID?.trim();
+  if (response.status !== 400 || !account || !env.CLOUDFLARE_API_TOKEN || !body.model.includes("/")) return response;
+  if (!unknownProvider(response.status, await response.clone().text().catch(() => ""))) return response;
+  await response.body?.cancel().catch(() => {});
+  console.warn("AI Gateway does not know this provider; using the AI REST API", { model: body.model });
+  return fetch(`${restBase(account)}/chat/completions`, {
     method: "POST",
-    headers: buildOpenAICompatHeaders(env),
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN}`,
+      "cf-aig-gateway-id": gatewayId
+    },
     body: JSON.stringify(body),
     signal
   });

@@ -5,10 +5,22 @@ import { supersedeMemory } from "../db/v2/memories";
 import type { Env } from "../types";
 import { nowIso } from "../utils/time";
 import { parseJsonArray } from "./candidateJudge";
-import { WORLD_FACT_TYPE } from "./canonicalTypes";
+import { isWorldKnowledge } from "./canonicalTypes";
 import { isScopedDecisionRecord } from "./currentState/store";
+import { isHandWrittenMemory } from "./rewriteGuard";
 import { DREAM_MONTHLY_REVIEW_SOURCE, MONTHLY_MERGE_REASON, parseOrigin, reviewedOrigin } from "./provenance";
 import { MEMORY_REWRITE_LIMIT } from "./writePolicy";
+
+/**
+ * 月度回顾不碰手写记忆：批准会用 source "review" 替换保留的那条、归档其余几条，手写身份就丢了。
+ * 新提议本来就不选手写记忆 (runMonthlyMemoryReview)；这里挡的是改版前挂着的旧提议，和提议生成后才变成手写的条目。
+ */
+export class MonthlyReviewHandWrittenError extends Error {
+  constructor() {
+    super("This monthly suggestion involves a hand-written memory. Edit it on the memory page instead.");
+    this.name = "MonthlyReviewHandWrittenError";
+  }
+}
 
 export async function approveMonthlyMemoryReview(env: Env, candidate: MemoryCandidateRow): Promise<string> {
   const { DB: db } = env;
@@ -27,6 +39,7 @@ export async function approveMonthlyMemoryReview(env: Env, candidate: MemoryCand
   if (!keeper || rows.length !== proposal.entries.length || rows.some(row => isScopedDecisionRecord(row.record))) {
     throw new Error("A memory in the monthly proposal has changed.");
   }
+  if (rows.some(row => isHandWrittenMemory(row.record))) throw new MonthlyReviewHandWrittenError();
   const now = nowIso();
   const write = candidateApprovalWrite(db, candidate, { source: candidate.source, note: "monthly_review_approved", target: null });
   const check = proposal.entries.map(entry => db.prepare(`SELECT CASE WHEN EXISTS (
@@ -49,7 +62,7 @@ export async function approveMonthlyMemoryReview(env: Env, candidate: MemoryCand
   try {
     const result = await supersedeMemory(env, {
       namespace, oldId: keeper.id, newContent: candidate.content, newType: keeper.type,
-      allowWorldFact: keeper.type === WORLD_FACT_TYPE, tags,
+      allowWorldFact: isWorldKnowledge(keeper), tags,
       validAsOf: first.valid_as_of, validUntil: first.valid_until, closePreviousValidity: false,
       reason: duplicates.length ? MONTHLY_MERGE_REASON : "monthly_memory_shorten",
       confidence: Math.max(...rows.map(row => row.record.confidence)),

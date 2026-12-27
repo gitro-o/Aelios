@@ -29,6 +29,10 @@ export interface Env {
   DEFAULT_UPSTREAM_MODEL?: string;
   ALLOW_MODEL_PASSTHROUGH?: string;
   AI_GATEWAY_BASE_URL?: string;
+  GEMINI_NATIVE_ENABLED?: string;
+  GEMINI_SAFETY_SETTINGS?: string;
+  GEMINI_WIRE_ESCAPE?: string;
+  GEMINI_API_KEY?: string;
   /** Comma-separated tool-definition fields to strip before every upstream send. */
   UPSTREAM_STRIP_TOOL_FIELDS?: string;
   CHATBOX_API_KEY?: string;
@@ -146,6 +150,8 @@ export interface Env {
   MEMORY_FILTER_MAX_CONTENT_CHARS?: string;
   MEMORY_FILTER_MIN_SCORE?: string;
   MEMORY_FILTER_FAIL_OPEN?: string;
+  RECALL_LEXICAL_ANCHORS?: string;
+  RECALL_LEXICAL_ANCHOR_MIN_SCORE?: string;
   RECALL_RERANK_MIN_SCORE?: string;
   RECALL_RERANK_TIMEOUT_MS?: string;
   EMBEDDING_MODEL?: string;
@@ -167,6 +173,23 @@ export interface DreamRunQueueMessage {
   namespace: string;
   dateLabel: string;
   force: boolean;
+  dryRun?: boolean;
+}
+
+export interface NightlyNamespaceQueueMessage {
+  type: "nightly_namespace";
+  namespace: string;
+  dateLabel: string;
+  cron?: string;
+}
+
+export interface DiaryWriteQueueMessage {
+  type: "diary_write";
+  jobId: string;
+  namespace: string;
+  dateLabel: string;
+  stage: "segment" | "merge";
+  trigger: "cron" | "manual" | "backfill";
 }
 
 export interface RollingWindowQueueMessage {
@@ -177,6 +200,8 @@ export interface RollingWindowQueueMessage {
 export type QueueMessage =
   | RetentionQueueMessage
   | DreamRunQueueMessage
+  | NightlyNamespaceQueueMessage
+  | DiaryWriteQueueMessage
   | RollingWindowQueueMessage
   | import("./gateway/record").GatewayExchange;
 

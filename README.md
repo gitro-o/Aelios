@@ -10,6 +10,12 @@ Aelios runs on Cloudflare Workers as a memory gateway. Your Chatbox, Claude Code
 your client  →  Aelios (identify, recall, record)  →  upstream model
 ```
 
+## Easiest: one-click install on the web
+
+Open **<https://install.dan9.si>** on a phone or computer and follow its two steps: get a key from Cloudflare, paste it back. It installs Aelios together with its home, [Apt 127](https://git.dan9.si/Aelios-project/Apt-127) (formerly Aelios-resident), into your own Cloudflare account, starts you on a free Workers AI model, and hands you the addresses and keys. No GitHub, no terminal. The page is in Chinese.
+
+If you already have them, running it again upgrades in place; memories, chats and keys stay. The key you paste is used once and deleted afterwards. The page's code is public at [Aelios-installer](https://git.dan9.si/Aelios-project/Aelios-installer).
+
 ## Let an AI set it up
 
 If you use Claude Code, Codex, Cursor, or an AI connected to the Cloudflare MCP server, send it this prompt.
@@ -144,11 +150,12 @@ If you renamed the D1 database or Vectorize index during a button setup, keep `C
 
 ## How Aelios works
 
-- **Per-turn recall** On every human turn to a primary model, Aelios searches Vectorize (`memo-kb`) and D1 full-text indexes, scores passages in one batch with Workers AI reranker (`@cf/baai/bge-reranker-base`), and appends the relevant clean originals to that turn. No generative LLM runs on the recall hot path.
-- **Daytime Dream** Enabled by default (`ROLLING_DREAM`). As new chats accumulate (10 messages or 8,000 characters by default), `@cf/cloudflare/clef-flash` checks whether the stretch contains anything worth keeping, and `DREAM_MODEL` (default `workers-ai/@cf/zai-org/glm-4.7-flash`) queues review candidates. Repeated explicit decisions on the same subject share one candidate for the day. Nightly review sees the last confirmation after the day's extraction is complete.
+- **Resident boxes** can request `mode: "auto"` on `POST /v1/memory/recall` to use the gateway’s automatic selection and limits. Boxes may keep the returned memory block in their current session. Explicit REST and MCP searches keep their own limits. This requires a Resident version that sends the mode.
+- **Per-turn recall** On every human turn to a primary model, Aelios searches Vectorize (`memo-kb`) and D1 full-text indexes, scores passages in one batch with Workers AI reranker (`@cf/baai/bge-reranker-base`), and appends the relevant clean originals to that turn. An optional setting in /admin, **Prioritize names in recall** (`RECALL_LEXICAL_ANCHORS`, off by default), lets gateway, REST and MCP recall append one low-scoring match if space remains after regular hits. A rare name needs supporting evidence in the memory. Glossary terms and aliases need a clear boundary and at least three characters to qualify, and the raw reranker score must reach the backup floor (default 0.05, adjustable from 0 to 1). If reranking fails or times out, ordinary keyword fallback remains available without a bonus slot. Matching depends on how the query and the memory are worded, so embedded names without a role or identity context can still be missed. No generative LLM runs on the recall hot path.
+- **Daytime Dream** Enabled by default (`ROLLING_DREAM`). As new chats accumulate (10 messages or 8,000 characters by default), `@cf/cloudflare/clef` checks whether the stretch contains anything worth keeping, and `DREAM_MODEL` (default `workers-ai/@cf/openai/gpt-oss-120b`) queues review candidates. Repeated explicit decisions on the same subject share one candidate for the day. Nightly review sees the last confirmation after the day's extraction is complete.
 - **Nightly Dream and Clef review** A daily cron (`10 20 * * *` UTC) processes the previous day's remaining chats, reviews pending candidates with `@cf/cloudflare/clef` (`CLEF_AUTO_REVIEW`, on by default and undoable per item), and writes the daily journal. It uses the remaining time to catch up older dates within a three-day window. The cron also handles weekly and monthly journals and retention.
 - **Multi-space reading** Each assistant writes to one `namespace` and can read up to 8 spaces via `readNamespaces` (for example reading an archived space or shared documentation alongside its own space).
-- **Provenance and cleanup** Raw chat lines live for 7 days by default (`MESSAGES_RETENTION_DAYS`). Unused memories expire after 180 days (pinned, identity, and persona memories never expire) and are hard-deleted 30 days later. The trash button on each line in `/admin` offers **Delete this line**, which keeps memories made from it, or **Delete with its memories**, which also removes memories that explicitly cited that line.
+- **Provenance and cleanup** Raw chat lines live for 7 days by default (`MESSAGES_RETENTION_DAYS`). Unused memories expire after 180 days (pinned, identity, persona, and hand-written memories never expire) and are hard-deleted 30 days later. The trash button on each line in `/admin` offers **Delete this line**, which keeps memories made from it, or **Delete with its memories**, which also removes memories that explicitly cited that line.
 
 For the full storage, Dream, provenance, and current-decision architecture, read [docs/memory-lifecycle.md](docs/memory-lifecycle.md).
 
@@ -161,7 +168,7 @@ Open `/admin` to inspect and manage every memory space. The sidebar switches bet
 | **Home** | Today's conversations and the latest Daytime Dream result. Last night’s card shows chat processing, candidate review, and journal writing for the same dialogue date |
 | **Review** | Pending memory candidates. Clef classifies unfamiliar Daytime Dream operations during its nightly evidence review. Proposals it cannot resolve stay visible with a reason. Memory changes appear under **Auto-handled this week** with one-click undo. When Clef is off, candidates wait for manual or MCP review; an unclassified proposal can be kept as a new memory or discarded. Imported candidates always wait under **Imported** |
 | **Journal** | Daily, weekly, and monthly entries (weeks older than ~5 weeks fold into the monthly entry), with **Rewrite from the originals** for days still within transcript retention |
-| **Memories** | Browse, search, edit, merge, and inspect version history across **Core**, **Keepsakes**, **Our words**, **Notebook**, **Handoff**, and **World facts** |
+| **Memories** | Browse, search, edit, merge, and inspect version history across **Core**, **Keepsakes**, **Our words**, **Notebook**, **Assistant journal**, **Handoff**, and **World facts** (Assistant journal browses, searches and deletes the entries your assistant wrote with the `journal` tool; it is separate from the nightly diary) |
 | **Star map** | Interactive 3D memory graph opened in its own page (`/admin/starmap`) |
 | **Dream activity** | Daytime retries, nightly batch history, and actual memory changes by date. Open technical details for model names and run IDs. Continue a date from its saved progress |
 | **Import & export** | Backup export (`md` or `jsonl`), structured entry import, chat log extraction, and zero-LLM chat archiving |
@@ -209,7 +216,7 @@ Connect your personal ChatGPT plan via OpenAI's Sign in with ChatGPT without an 
 2. Your browser redirects to an unreachable `127.0.0.1` URL. Copy that full address from the address bar, paste it back into `/admin`, and click **Finish sign-in**.
 3. Call models as `chatgpt/<model>` (click **Test** to inspect available models) and add `chatgpt/*` to an assistant's primary models to enable memory.
 
-Tokens are encrypted in D1 with a key derived from `CHATBOX_API_KEY` (rotating that key requires signing in again). Chat Completions, Anthropic Messages, and Responses clients all work on this route, including function tools and web search, while hosted tools (image generation, file search, code interpreter, remote MCP) are unsupported. You can also set `DREAM_MODEL` or `DIARY_MODEL` to `chatgpt/<model>`, which counts toward your plan usage. Technical details on GPT prompt caching and recall placement live in [docs/memory-gateway.md](docs/memory-gateway.md).
+Tokens are encrypted in D1 with a key derived from `CHATBOX_API_KEY` (rotating that key requires signing in again). Chat Completions, Anthropic Messages, and Responses clients all work on this route, including function tools and web search, while hosted tools (file search, code interpreter, remote MCP) are unsupported. The image generation tool is passed on to the plan rather than refused by Aelios: if the plan takes it, Chat Completions callers get the picture as `images` (`[{ type: "image_url", image_url: { url: "data:…" } }]`) on the chunk or message; if it does not, they get the plan's own `400`. You can also set `DREAM_MODEL` or `DIARY_MODEL` to `chatgpt/<model>`, which counts toward your plan usage. Technical details on GPT prompt caching and recall placement live in [docs/memory-gateway.md](docs/memory-gateway.md).
 
 ### MCP connector (Claude app, Claude Code, Codex)
 
@@ -228,7 +235,7 @@ You have access to my Aelios memory connector for long-term memory. Call wake_up
 ```
 
 - **Direct-chat clients** Chats in the official Claude app skip the gateway, so `log_conversation` hands the transcript to Aelios for daytime/nightly Dream and journals. Gateway clients record automatically and skip `log_conversation`.
-- **Tool sets** Twelve everyday tools are listed by default. Append `&tools=all` to include maintenance tools (`memory_get` and `memory_export`).
+- **Tool sets** Thirteen everyday tools are listed by default. Append `&tools=all` to include maintenance tools (`memory_get` and `memory_export`).
 
 ### Magpie gateway plugin
 
@@ -242,9 +249,9 @@ If you use Claude Code with a subscription and cannot route through API mode, in
 
 Add the `GUIDE_DOG_API_KEY` Worker Secret and point image-description requests to `https://<your-worker-url>/v1/guide-dog/chat/completions` (or base URL `https://<your-worker-url>/v1/guide-dog` with model `companion`). This route describes images and writes no memory.
 
-### Companion Worker (`Aelios-resident`)
+### Companion Worker (Apt 127)
 
-[Aelios-resident](https://github.com/Aelios-project/Aelios-resident) is a separate Durable Object companion running on Cloudflare Workers Free with Telegram and web chat unified into one thread. Point its settings page at your Aelios URL, API key, and assistant slug to give it shared long-term memory, handoff letters, web search, and scheduled check-ins.
+[Apt 127](https://git.dan9.si/Aelios-project/Apt-127), formerly Aelios-resident, is a separate Durable Object companion running on Cloudflare Workers Free with Telegram and web chat unified into one thread. Point its settings page at your Aelios URL, API key, and assistant slug to give it shared long-term memory, handoff letters, web search, and scheduled check-ins.
 
 ## Common pitfalls and Workers Free notes
 
@@ -277,8 +284,8 @@ Add the `GUIDE_DOG_API_KEY` Worker Secret and point image-description requests t
 | Queue | `companion-memory` (`max_batch_size = 1`) |
 | Embedding model | `workers-ai/@cf/baai/bge-m3` |
 | Reranker model | `@cf/baai/bge-reranker-base` |
-| Default Dream / Diary model | `workers-ai/@cf/zai-org/glm-4.7-flash` |
-| Triage / Review models | `@cf/cloudflare/clef-flash` / `@cf/cloudflare/clef` |
+| Default Dream / Diary model | `workers-ai/@cf/openai/gpt-oss-120b` |
+| Triage / Review models | `@cf/cloudflare/clef` |
 
 When helping someone deploy, always deploy from the user's own GitHub repository and keep all secrets inside their Cloudflare account.
 
@@ -302,6 +309,7 @@ All endpoints other than `/health` and `/admin` require `Authorization: Bearer <
 | `GET` | `/v1/memory_boot` | Cold-start pack (omits current handoff) |
 | `GET` / `PUT` / `DELETE` | `/v1/handoff` | Current handoff letter with `expected_revision` optimistic lock |
 | `GET` / `POST` / `PATCH` / `DELETE` | `/v1/notebook`, `/v1/notebook/:id` | Named working-note pages (`DELETE ?confirm=all` clears the space) |
+| `GET` / `POST` / `DELETE` | `/v1/journal`, `/v1/journal/:id` | The assistant's own append-only journal: list by date (`date`, `from`, `to`), keyword search (`q`), read, write (`content`, optional `date` and `client_key`) and delete one entry. Never recalled automatically, never expires, never touched by Dream |
 | `GET` / `POST` / `DELETE` | `/v1/precious`, `/v1/glossary` | Keepsake originals (a `client_key` on `POST /v1/precious` writes one once; the same key again returns it, and one with the same content written without a key takes the key) and shared glossary |
 | `GET` / `POST` | `/v1/diary`, `/v1/diary/recent`, `/admin/diary-rewrite` | Journal reads and rewriting a retained day from raw chat |
 | `GET` / `POST` | `/v1/dream/status`, `/run`, `/resolve`, `/admin/dream/harvest` | Dream status, sync or queued manual runs, stale-run resolution, and per-night harvest |
@@ -310,14 +318,14 @@ All endpoints other than `/health` and `/admin` require `Authorization: Bearer <
 
 ## MCP tools
 
-- **Default 12 tools** `wake_up`, `recall`, `remember`, `keep_moment`, `forget`, `learn_word`, `read_diary`, `search_chat`, `log_conversation`, `list_memories`, `handoff`, `notebook`
+- **Default 13 tools** `wake_up`, `recall`, `remember`, `keep_moment`, `forget`, `learn_word`, `read_diary`, `search_chat`, `log_conversation`, `list_memories`, `handoff`, `notebook`, `journal`
 - **When `CLEF_AUTO_REVIEW` is off** Also lists `memory_candidates` and `memory_review`
 - **With `&tools=all`** Also lists `memory_get` and `memory_export`
 - **Legacy aliases** `memory_boot`, `memory_recall`, `memory_search`, `memory_upsert`, `memory_supersede`, `memory_archive`, `memory_delete`, `memory_ingest`, `memory_pin`, `glossary_set`, `diary_get`, and `memory_list` stay callable for older scripts while remaining hidden from `tools/list`
 
 ## Dream model and output budget
 
-Background extraction, daytime Dream, weekly summaries, and chat imports use `DREAM_MODEL` (default `workers-ai/@cf/zai-org/glm-4.7-flash`). Daily journals and monthly summaries optionally override this with `DIARY_MODEL`. Output length is configured via `DREAM_MAX_TOKENS` (1 to 65,536). Leaving any text setting blank in `/admin` falls back to the effective default displayed beside that field. The repository `wrangler.toml` sets `DREAM_MAX_TOKENS` to `8000`. If neither the deployment nor Settings provides a current or legacy value, Workers AI uses `8000` and other gateways use the upstream provider's default. The ChatGPT plan route always applies its own limit.
+Background extraction, daytime Dream, weekly summaries, and chat imports use `DREAM_MODEL` (default `workers-ai/@cf/openai/gpt-oss-120b`). Daily journals and monthly summaries optionally override this with `DIARY_MODEL`. Output length is configured via `DREAM_MAX_TOKENS` (1 to 65,536). Leaving any text setting blank in `/admin` falls back to the effective default displayed beside that field. The repository `wrangler.toml` sets `DREAM_MAX_TOKENS` to `8000`. If neither the deployment nor Settings provides a current or legacy value, Workers AI uses `8000` and other gateways use the upstream provider's default. The ChatGPT plan route always applies its own limit.
 
 ## Local verification
 

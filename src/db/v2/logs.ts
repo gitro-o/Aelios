@@ -1,5 +1,9 @@
 import { nowIso } from "../../utils/time";
 import { parseStringArray } from "../../utils/parse";
+import { neutralizeMemoryTags } from "../../utils/sanitize";
+
+// Diary titles and summaries are written by the gateway's own model from chat (daily, weekly, monthly): forged
+// system tags are neutralized on the way into the table. Lossless; read_diary and recall escape again on the way out.
 
 // =====================================================================
 // 昨天日志 daily_log (dream 每天写一条，boot 读"昨天")
@@ -55,14 +59,24 @@ export async function getDailyLog(
   return row ? mapDailyLog(row) : null;
 }
 
-export async function upsertDailyLog(
-  db: D1Database,
-  input: { namespace: string; date: string; title: string; summary: string; rebuild?: boolean; contextRefs?: string[]; sourceMessageIds?: string[] }
-): Promise<DailyLogRow> {
-  const now = nowIso();
-  const sourceMessageIds = [...new Set((input.sourceMessageIds ?? []).filter(Boolean))];
-  const encoded = JSON.stringify(sourceMessageIds);
-  await db
+export interface DailyLogWrite {
+  namespace: string;
+  date: string;
+  title: string;
+  summary: string;
+  rebuild?: boolean;
+  contextRefs?: string[];
+  sourceMessageIds?: string[];
+  housekeepingDraft?: boolean;
+}
+
+function dailySourceIds(input: DailyLogWrite): string[] {
+  return [...new Set((input.sourceMessageIds ?? []).filter(Boolean))];
+}
+
+export function bindUpsertDailyLog(db: D1Database, input: DailyLogWrite, updatedAt = nowIso()): D1PreparedStatement {
+  const sourceMessageIds = dailySourceIds(input);
+  return db
     .prepare(
       `INSERT INTO daily_log (namespace, date, title, summary, source_message_ids, updated_at, input_refs, context_refs) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(namespace, date) DO UPDATE SET
@@ -70,16 +84,26 @@ export async function upsertDailyLog(
          summary = excluded.summary,
          source_message_ids = excluded.source_message_ids,
          needs_rebuild = 0, context_refs = excluded.context_refs, input_refs = excluded.input_refs,
-         updated_at = excluded.updated_at WHERE daily_log.needs_rebuild=0 OR ?=1`
+         updated_at = excluded.updated_at WHERE (daily_log.needs_rebuild=0 OR ?=1)
+           AND (?=0 OR NOT EXISTS (SELECT 1 FROM memory_events
+             WHERE id='evt_dream_followup:' || excluded.namespace || ':' || excluded.date
+               AND namespace=excluded.namespace AND json_valid(payload_json)
+               AND json_extract(payload_json, '$.diary.status')='written'))`
     )
-    .bind(input.namespace, input.date, input.title, input.summary, encoded, now, JSON.stringify(sourceMessageIds.map(id => `message:${id}`)), JSON.stringify(input.contextRefs ?? []), input.rebuild ? 1 : 0)
-    .run();
+    .bind(input.namespace, input.date, neutralizeMemoryTags(input.title), neutralizeMemoryTags(input.summary), JSON.stringify(sourceMessageIds), updatedAt,
+      JSON.stringify(sourceMessageIds.map(id => `message:${id}`)), JSON.stringify(input.contextRefs ?? []),
+      input.rebuild ? 1 : 0, input.housekeepingDraft ? 1 : 0);
+}
+
+export async function upsertDailyLog(db: D1Database, input: DailyLogWrite): Promise<DailyLogRow> {
+  const now = nowIso();
+  await bindUpsertDailyLog(db, input, now).run();
   return {
     namespace: input.namespace,
     date: input.date,
     title: input.title,
     summary: input.summary,
-    source_message_ids: sourceMessageIds,
+    source_message_ids: dailySourceIds(input),
     updated_at: now
   };
 }
@@ -230,8 +254,8 @@ export function bindUpsertWeeklyLogStatement(
       input.week,
       input.startDate,
       input.endDate,
-      input.title,
-      input.summary,
+      neutralizeMemoryTags(input.title),
+      neutralizeMemoryTags(input.summary),
       input.sourceDays,
       now
     );
@@ -371,8 +395,8 @@ export function bindUpsertMonthlyLogStatement(
     .bind(
       input.namespace,
       input.month,
-      input.title,
-      input.summary,
+      neutralizeMemoryTags(input.title),
+      neutralizeMemoryTags(input.summary),
       input.sourceWeekCount,
       createdAt,
       now

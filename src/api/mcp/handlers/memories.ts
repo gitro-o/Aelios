@@ -24,8 +24,10 @@ import {
   getVectorMemory,
   listVectorMemories
 } from "../../../memory/vectorStore";
+import { WORLD_FACT_TYPE } from "../../../memory/canonicalTypes";
 import type { Env, KeyProfile } from "../../../types";
 import { newId } from "../../../utils/ids";
+import { cleanMemoryField, cleanMemoryWrite } from "../../../utils/sanitize";
 import {
   readBoolean,
   readMessages,
@@ -37,6 +39,11 @@ import {
   resolveNamespace
 } from "../../../utils/request";
 import { hasScope, textToolResult, toolError } from "../protocol";
+
+// Short model-written fields that come back in recall and list results.
+const field = (value: string | undefined) => (value === undefined ? undefined : cleanMemoryField(value) || undefined);
+const fields = (values: string[]) => values.map(cleanMemoryField).filter(Boolean);
+const errorText = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback);
 
 export async function handleMemoryTool(
   name: string,
@@ -50,7 +57,9 @@ export async function handleMemoryTool(
   if (name === "remember") {
     if (!hasScope(profile, "memory:write")) return toolError("Missing memory:write scope");
     if (!isV2Enabled(env)) return toolError("remember requires MEMORY_LIFECYCLE_ENABLED=true");
-    const content = readString(args.content);
+    const raw = readString(args.content);
+    let content: string | undefined;
+    try { content = raw && cleanMemoryWrite(raw); } catch (error) { return toolError(errorText(error, "remember failed")); }
     if (!content) return toolError("content is required");
     const namespace = resolveNamespace(profile, args.namespace);
     const replaces = readString(args.replaces);
@@ -60,7 +69,9 @@ export async function handleMemoryTool(
       const sourceMessageIds = await retainedMessageIds(env.DB, namespace, readStringArray(args.source_message_ids));
       const result = await writeMemory(env, {
         namespace,
-        factKey: readString(args.fact_key) ?? (replaces ? undefined : `remember:${newId("k").slice(2)}`),
+        factKey: field(readString(args.fact_key)) ?? (replaces ? undefined : `remember:${newId("k").slice(2)}`),
+        // 世界知识按明写的 key 重新写入时自动刷新 (住户搜网学习：fact_key=world:…)；随机生成的 key 不算。
+        refreshWorldFactByKey: Boolean(field(readString(args.fact_key))),
         content,
         summary: readString(args.summary) || null,
         mode: saveNew ? "save_new" : "confirm",
@@ -70,14 +81,14 @@ export async function handleMemoryTool(
         reason: readString(args.reason),
         importance: readNumber(args.importance, 0.6),
         confidence: readNumber(args.confidence, 0.8),
-        tags: Array.isArray(args.tags) ? readStringArray(args.tags) : undefined,
+        tags: Array.isArray(args.tags) ? fields(readStringArray(args.tags)) : undefined,
         source: "mcp",
         provenance: explicitWrite(profile, "mcp", readString(args.authored_by)),
         sourceMessageIds,
         validAsOf: readString(args.valid_as_of),
         validUntil: normalizeValidityDate(args.valid_until),
-        authoredBy: readString(args.authored_by) || null,
-        responseTendency: readString(args.response_tendency) || null
+        authoredBy: field(readString(args.authored_by)) || null,
+        responseTendency: field(readString(args.response_tendency)) || null
       });
       if (result.action === "needs_decision") {
         return textToolResult({ data: { id: null, created: false, replaced: null, action: result.action,
@@ -120,7 +131,9 @@ export async function handleMemoryTool(
   if (name === "memory_create") {
     if (!hasScope(profile, "memory:write")) return toolError("Missing memory:write scope");
     if (isV2Enabled(env)) return toolError("memory_create is deprecated in v2; use remember");
-    const content = readString(args.content);
+    const raw = readString(args.content);
+    let content: string | undefined;
+    try { content = raw && cleanMemoryWrite(raw); } catch (error) { return toolError(errorText(error, "memory_create failed")); }
     if (!content) return toolError("content is required");
     let memory: Awaited<ReturnType<typeof createVectorMemory>>;
     try {
@@ -128,11 +141,11 @@ export async function handleMemoryTool(
         namespace: resolveNamespace(profile, args.namespace),
         type: readString(args.type) || "note",
         content,
-        summary: readString(args.summary) || null,
+        summary: field(readString(args.summary)) || null,
         importance: readNumber(args.importance, 0.5),
         confidence: readNumber(args.confidence, 0.8),
         pinned: readBoolean(args.pinned),
-        tags: readStringArray(args.tags),
+        tags: fields(readStringArray(args.tags)),
         source: readString(args.source) || "mcp",
         sourceMessageIds: []
       });
@@ -153,6 +166,8 @@ export async function handleMemoryTool(
       const page = await listMemoriesPage(env.DB, {
         namespace,
         type: readString(args.type),
+        // 世界知识单独列：不指定 type 时不混进来，要看就传 type=world_fact。
+        excludeType: WORLD_FACT_TYPE,
         status: readString(args.status) ?? "active",
         limit,
         offset: readNonNegativeInt(args.offset ?? 0, 0, 1000000)
@@ -291,7 +306,9 @@ export async function handleMemoryTool(
   if (name === "memory_pin") {
     if (!hasScope(profile, "memory:write")) return toolError("Missing memory:write scope");
     if (!isV2Enabled(env)) return toolError(`${requested} requires MEMORY_LIFECYCLE_ENABLED=true`);
-    const content = readString(args.content);
+    const raw = readString(args.content);
+    let content: string | undefined;
+    try { content = raw && cleanMemoryWrite(raw); } catch (error) { return toolError(errorText(error, `${requested} failed`)); }
     if (!content) return toolError("content is required");
     const precious = await createPrecious(env.DB, {
       namespace: resolveNamespace(profile, args.namespace),
@@ -304,16 +321,22 @@ export async function handleMemoryTool(
   if (name === "glossary_set") {
     if (!hasScope(profile, "memory:write")) return toolError("Missing memory:write scope");
     if (!isV2Enabled(env)) return toolError(`${requested} requires MEMORY_LIFECYCLE_ENABLED=true`);
-    const term = readString(args.term);
-    const definition = readString(args.definition);
+    const rawTerm = readString(args.term);
+    const rawDefinition = readString(args.definition);
+    let term: string | undefined;
+    let definition: string | undefined;
+    try {
+      term = rawTerm && cleanMemoryWrite(rawTerm);
+      definition = rawDefinition && cleanMemoryWrite(rawDefinition);
+    } catch (error) { return toolError(errorText(error, `${requested} failed`)); }
     if (!term) return toolError("term is required");
     if (!definition) return toolError("definition is required");
     const row = await upsertGlossary(env.DB, {
       namespace: resolveNamespace(profile, args.namespace),
       term,
-      aliases: readStringArray(args.aliases),
+      aliases: fields(readStringArray(args.aliases)),
       definition,
-      examples: readStringArray(args.examples)
+      examples: fields(readStringArray(args.examples))
     });
     return textToolResult({ data: row });
   }
@@ -321,8 +344,10 @@ export async function handleMemoryTool(
   if (name === "memory_upsert") {
     if (!hasScope(profile, "memory:write")) return toolError("Missing memory:write scope");
     if (!isV2Enabled(env)) return toolError("memory_upsert requires MEMORY_LIFECYCLE_ENABLED=true");
-    const factKey = readString(args.fact_key);
-    const content = readString(args.content);
+    const factKey = field(readString(args.fact_key));
+    const raw = readString(args.content);
+    let content: string | undefined;
+    try { content = raw && cleanMemoryWrite(raw); } catch (error) { return toolError(errorText(error, "memory_upsert failed")); }
     if (!factKey) return toolError("fact_key is required");
     if (!content) return toolError("content is required");
     try {
@@ -334,13 +359,13 @@ export async function handleMemoryTool(
         type: readString(args.type) || "fact",
         importance: readNumber(args.importance, 0.6),
         confidence: readNumber(args.confidence, 0.8),
-        tags: readStringArray(args.tags),
+        tags: fields(readStringArray(args.tags)),
         source: readString(args.source) || "mcp",
         provenance: explicitWrite(profile, "mcp", readString(args.authored_by)),
         validAsOf: readString(args.valid_as_of),
         validUntil: normalizeValidityDate(args.valid_until),
-        authoredBy: readString(args.authored_by) || null,
-        responseTendency: readString(args.response_tendency) || null
+        authoredBy: field(readString(args.authored_by)) || null,
+        responseTendency: field(readString(args.response_tendency)) || null
       });
       return textToolResult({ data: result });
     } catch (error) {
@@ -352,7 +377,9 @@ export async function handleMemoryTool(
     if (!hasScope(profile, "memory:write")) return toolError("Missing memory:write scope");
     if (!isV2Enabled(env)) return toolError("memory_supersede requires MEMORY_LIFECYCLE_ENABLED=true");
     const oldId = readString(args.old_id);
-    const newContent = readString(args.new_content);
+    const rawContent = readString(args.new_content);
+    let newContent: string | undefined;
+    try { newContent = rawContent && cleanMemoryWrite(rawContent); } catch (error) { return toolError(errorText(error, "memory_supersede failed")); }
     if (!oldId) return toolError("old_id is required");
     if (!newContent) return toolError("new_content is required");
     try {
@@ -361,15 +388,15 @@ export async function handleMemoryTool(
         oldId,
         newContent,
         newType: readString(args.new_type) || "world_fact",
-        newFactKey: readString(args.new_fact_key),
+        newFactKey: field(readString(args.new_fact_key)),
         validAsOf: readString(args.valid_as_of),
         validUntil: normalizeValidityDate(args.valid_until),
         reason: readString(args.reason),
         // MCP 走的是亲手通道：source 记 "mcp"，E 轴字段随之生效 (也能亲手 supersede 亲笔记忆)。
         source: "mcp",
         provenance: explicitWrite(profile, "mcp", readString(args.authored_by)),
-        authoredBy: readString(args.authored_by) || null,
-        responseTendency: readString(args.response_tendency) || null
+        authoredBy: field(readString(args.authored_by)) || null,
+        responseTendency: field(readString(args.response_tendency)) || null
       });
       return textToolResult({ data: result });
     } catch (error) {

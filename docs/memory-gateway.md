@@ -9,7 +9,7 @@ Aelios 负责身份识别、单轮记忆召回与对话记录，客户端工具�
 | Worker | 原生协议入口、身份与主模型判定、单轮记忆注入、流式透传与响应头诊断 |
 | Cloudflare AI Gateway | Provider 路由（`author/model`）、BYOK 密钥托管、Unified Billing、限流与日志 |
 | Cloudflare Dynamic Routes | 预算、跨模型路由与上游回退（在 Cloudflare 控制台配置） |
-| Workers AI | 向量化（`@cf/baai/bge-m3`）、重排（`@cf/baai/bge-reranker-base`）、默认 Dream（`glm-4.7-flash`）与 Clef 判定 |
+| Workers AI | 向量化（`@cf/baai/bge-m3`）、重排（`@cf/baai/bge-reranker-base`）、默认 Dream（`gpt-oss-120b`）与 Clef 判定 |
 | Vectorize (`memo-kb`) | 按 `namespace` 隔离的 1024 维余弦向量索引 |
 | D1 (`companion_memory_proxy`) | 网关配置、原始对话、记忆、候选、日记、来源撤销表、ChatGPT 加密令牌 |
 | Queue (`companion-memory`) | 异步对话落库、白天整理窗口与后台手动 Dream |
@@ -56,8 +56,10 @@ Aelios 负责身份识别、单轮记忆召回与对话记录，客户端工具�
 
 - 该线路直接请求 `https://api.openai.com/v1/responses`（强制 `store: false`、`stream: true`），绕过 Cloudflare AI Gateway 与 `CLOUDFLARE_API_TOKEN`。
 - Chat Completions、Anthropic Messages 与 Responses 客户端均可使用。前两种协议在网关内双向转换为 Responses（包含工具调用与思考摘要），随后按常规主模型完成召回与记录。
-- 托管工具（图片生成、文件搜索、代码解释器、远端 MCP）、`previous_response_id`、`n > 1` 与音频输入会在发出前返回 `400`，函数工具与联网搜索正常支持。
+- 托管工具（文件搜索、代码解释器、远端 MCP）、`previous_response_id`、`n > 1` 与音频输入会在发出前返回 `400`，函数工具与联网搜索正常支持。
+- 图片生成（`image_generation`）照传给上游，由套餐决定接不接（OpenAI 的预览限制里写着不支持；被拒时把上游的 `400` 原样交给客户端，`tools` 不会被丢掉重试）。接了时，Chat Completions 的流式 chunk 在 `delta.images`、非流式在 `message.images` 里带 `[{ type: "image_url", image_url: { url: "data:image/<格式>;base64,…" } }]`（OpenRouter 的写法），只给完成的图，不给 `partial_image`；记录与召回不含图片数据。Responses 客户端原样拿到 `image_generation_call`；Anthropic Messages 协议仍只接自定义工具与联网搜索。
 - 首条内容事件之前的上游失败返回真实 HTTP 状态码，流开始后的错误以流内 error 事件传递。
+- 每次失败（上游非 2xx、首条内容前的流内失败、登录态拿不到令牌、网络错误或超时；调用方自己断开不算）都会在 Workers Logs 写一行 `upstream call failed`（`console.warn`）。字段：`provider`、`model`、`stage`（`response` / `stream` / `auth` / `network` / `internal`）、`status`、`request_id` / `cf_ray` / `aig_log_id`、学习轮次 `round` 与该轮发送次数 `sends`（401 强制刷新后重试为 2），以及请求进入 Cloudflare 的 `colo` / `country`（取自 `request.cf`，后台任务没有）。上游的 `code` / `type` / `param` 只在是不超过 80 字符的标识符（字母、数字和 `_.:@-[]/`，且不含密钥、邮箱、账号 ID 或像生成串的片段）时原样记录，否则记 `[unrecognized]`；`request_id` 等响应头 ID 同样过密钥、邮箱和账号 ID 过滤。上游的文字说明一律不记原文（没有哪家保证措辞固定，例如 OpenAI 的限流句子会写出组织和项目 ID），只记 `message_hint`（`region`、`blocked_page`、`rate_limit`、`quota`、`unavailable`、`network`、`auth`、`model`、`invalid_request`、`html`、`other` 之一）和 `message_chars`（长度）。不记令牌、Cookie、鉴权头、账号 ID、邮箱、消息内容或上游响应体。失败响应体只读副本的前 4 KB、最多等 1 秒（超过 4 KB 的 JSON 仍从开头取 `code` / `type` / `param`，并以 `body_bytes` 记真实大小）；有 `waitUntil` 时副本与响应并行读取，不挡响应，没有时（部分后台任务）失败的调用最多多等 1 秒；日志出错不影响响应。AI Gateway、中转、Gemini 原生线路和后台模型调用的非 2xx 回答也写同一行。D1 的 `gateway_exchanges` 只记 `http_status` 与 `completion_status`，失败原因只在日志里。
 - 会话缓存亲和度读取 `x-aelios-session-id`（兼容 Codex 的 `session-id`），两者均缺失时读取请求体中的 `prompt_cache_key`，与已认证的记忆空间和助手代号哈希后同时写入上游 `session-id` 与 `prompt_cache_key`。
 
 ### GPT 模型召回位置与提示词缓存
@@ -102,7 +104,30 @@ Aelios 单次请求只发往一个上游，不重排客户端前缀，也不主�
 - **顶层 `cache_control` 兼容** 为兼容部分拒绝顶层 `cache_control` 的代理或 Vertex 线路，网关会将其转换为注入前最后一个可缓存块上的显式断点，原有断点保持不变，TTL 冲突或断点超过 4 个时提前返回 `400`。
 - **Anthropic thinking 策略** 支持 `auto`（默认）、`passthrough` 与 `drop_block`。主模型走 Messages API 时，`auto` 对原生 Anthropic 及模型 ID 含 `claude` 的请求启用前缀失配处理，匹配忽略大小写。上游拒绝自动添加的控制参数时，网关按客户端原有的思考设置重试一次。完整行为矩阵见 [docs/request-contract.md](request-contract.md)。
 - **工具字段自适应剥离** 当某条线路返回 `400` 并提示 `unrecognizedProperty=<字段>`（常见于 Vertex 拒绝工具级 `cache_control` 或中转层拒绝 `eager_input_streaming`），网关剥离该字段重试，并在当前 isolate 按线路记住该规则。若希望首轮即预先剥离，可在「设置 → 模型与线路」填写逗号分隔的 `UPSTREAM_STRIP_TOOL_FIELDS`（工具核心字段 `name`、`description`、`input_schema`、`type` 受保护，禁止剥离）。
-- **诊断响应头** 响应附带 `x-aelios-identity`、`x-aelios-memory`、`x-aelios-provider`、`x-aelios-model` 与 `x-aelios-normalized`（已清洗的非规范字段数），实际模型与 provider 优先采用上游返回的 `cf-aig-model` / `cf-aig-provider`。
+- **诊断响应头** 响应附带 `x-aelios-identity`、`x-aelios-memory`、`x-aelios-provider`、`x-aelios-model` 与 `x-aelios-normalized`（已清洗的非规范字段数），实际模型与 provider 优先采用上游返回的 `cf-aig-model` / `cf-aig-provider`。`recall_explain` 回执会在专名或黑话优先选入时于 `decisions` 与 `items` 中记录 `reason: "lexical_anchor_selected"` 及触发词 `anchor_term`。
+
+### 专名优先召回
+
+`/admin → 设置 → 记忆召回` 中的 `RECALL_LEXICAL_ANCHORS` 默认关闭。开启后，网关和 Hook 先选正常命中。闲聊时可在通常的 1 条之外补 1 条有佐证的专名，仍受全局条数和字数限制。上限为 1 时，低分结果无法挤走正常命中。黑话正名和别名要有明确边界，少于三个字符时只走普通召回，词条本身仍会返回。补位按原始重排分判断，`RECALL_LEXICAL_ANCHOR_MIN_SCORE` 默认 `0.05`，可填 0 到 1，留空恢复部署值。重排失败、关闭或超时时没有额外名额，普通词面命中仍可入选，回执的 `decisions` 标为 `lexical_fallback_selected`。能不能召回取决于查询和记忆的写法，嵌入式名字没有角色或身份上下文时可能漏掉。可在「召回记录」查看 `lexical_anchor_selected`、触发词和实际注入片段。详见[专名优先召回规则](memory-lifecycle.md#专名优先召回默认关)。
+
+### 住户盒子的自动召回
+
+能自行发模型请求的客户端可用 `POST /v1/memory/recall` 请求自动召回。以下例子使用前文的共享空间配置。
+
+```json
+{
+  "mode": "auto",
+  "identity": "coder",
+  "namespace": "coder",
+  "query": "后来呢？",
+  "history": [{"role": "user", "content": "想起那次展览了"}]
+}
+```
+
+- 住户只在人的新回合请求一次。它负责选择主对话、发送模型请求和沿用原方式记录聊天。自动接口只生成记忆段，不转发模型请求、不收录对话、不附加纪念日提示。可选的 `history` 为最近可见的用户和助手文本，最多 24 条、合计 12000 个 UTF-16 单元，供追问和可见内容去重。缺少较早上下文时结果可能不同。
+- 请求需要 `memory:read`。省略 `identity` 时用这把钥匙可用的第一个网关身份。点名无权使用的身份返回 403。请求空间须在密钥权限内并与身份写入空间相同，否则返回 409。共享读取范围只认身份配置。没有可用身份且未点名时只读密钥可用的单个 REST 空间。
+- 自动请求和网关共用候选、原文窗口、重排、专名补位、去重、条数与字数预算和失败回退。`k`、`min_score` 等主动查询选项不能改变自动筛选。返回 `patch`、`recall_id` 和 `meta`。盒子把非空 `patch` 原样追加一次，可以在当前会话中保留。网关仍标「仅供本轮参考」。空串表示本轮不追加。v2 关闭时退回主动检索，返回与普通 REST 相同的旧格式结果。
+- `recall_explain` 记录筛选结果，此时不计注入。住户在盒子回复后提交这一轮对话时，在 `POST /v1/memory/ingest` 带上 `recall_id`，服务端才按记录里的记忆 ID 计一次注入。只认提交空间里的记录，重复提交不重复计数。未知或其他空间的 `recall_id` 直接忽略，不影响收录。没有 `mode: "auto"` 的普通 REST 请求、住户的 `memory_recall` 工具和 MCP `recall` 继续走主动检索。旧版住户调用的是普通 REST。
 
 ## Hook 接口（magpie 插件用）
 

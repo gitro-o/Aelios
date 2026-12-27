@@ -17,11 +17,11 @@ import {
   updateMemoryCandidateStatus,
   type MemoryCandidateRow
 } from "../db/v2";
-import { DREAM_MONTHLY_REVIEW_SOURCE, isExplicitMemory, parseOrigin, UNCLASSIFIED_DREAM_SOURCE } from "./provenance";
+import { DREAM_MONTHLY_REVIEW_SOURCE, parseOrigin, UNCLASSIFIED_DREAM_SOURCE } from "./provenance";
+import { autoRewriteBlock, REWRITE_BLOCK_REASONS } from "./rewriteGuard";
 import type { Env, MemoryRecord, MessageRecord } from "../types";
 import { askClef, buildClefInput, CLEF_JUDGE_NAME, CLEF_MODEL, CLEF_REVIEW_TIMEOUT_MS, isClefReviewOn } from "./clefJudge";
-import { approveCandidate, loadCandidateTarget } from "./candidateApproval";
-import { isScopedDecisionRecord } from "./currentState/store";
+import { approveCandidate, isCoveredByHandWritten, loadCandidateTarget } from "./candidateApproval";
 import { reviewDreamOperation } from "./operationReview";
 import { isDecisionDayComplete, reviewDailyDecision } from "./dream/dailyDecisionReview";
 import { withDreamModelDeadline } from "./dream/modelCall";
@@ -137,6 +137,8 @@ export async function runCandidateJudge(
     status: "pending",
     limit,
     dailyDecisionsBefore: today,
+    // 撤回放回待审的 (undo: ) 由人接手：不取出来，不占名额，也不计入 kept，下一趟不会又作废一遍。
+    excludeUndone: true,
     excludeSources: [...IMPORT_CANDIDATE_SOURCES, DREAM_MONTHLY_REVIEW_SOURCE]
   });
   if (candidates.length === 0) {
@@ -177,11 +179,19 @@ export async function runCandidateJudge(
           continue;
         }
       }
-      const needsTarget = judgeKindFor(candidate.source) !== "add";
+      const kind = judgeKindFor(candidate.source);
+      const needsTarget = kind !== "add";
       const target = needsTarget ? await loadCandidateTarget(env, candidate) : null;
-      if (needsTarget && (!target || target.status !== "active" || target.pinned ||
-        isExplicitMemory(target) || isScopedDecisionRecord(target))) {
-        kept++;
+      const blocked = needsTarget ? autoRewriteBlock(target, kind === "delete" ? "archive" : "update") : null;
+      if (blocked) {
+        // 目标受保护或已不在：这条提议注定批不了，留着只会永远挂在审核页。只丢提议，目标记忆不碰。
+        const settled = await settlePendingCandidate(env.DB, candidate, {
+          status: "discarded", note: `${judgeNotePrefix(judgedBy)}${REWRITE_BLOCK_REASONS[blocked]}，提议作废`
+        }).run();
+        if (settled.meta.changes) {
+          judged += 1;
+          discarded += 1;
+        } else kept += 1;
         continue;
       }
       const sourceMessageIds = parseJsonArray(candidate.source_message_ids);
@@ -231,10 +241,12 @@ export async function runCandidateJudge(
 
       if (decision === "approve") {
         const write = candidateApprovalWrite(env.DB, candidate, { source: candidate.source, note: decisionNote, target });
-        await approveCandidate(env, namespace, candidate, tags, sourceMessageIds, "judge", write, {
-          evidence: messages, deadlineAt: options.deadlineAt, replaces: target?.id
+        const memoryId = await approveCandidate(env, namespace, candidate, tags, sourceMessageIds, "judge", write, {
+          approval: "automatic", evidence: messages, deadlineAt: options.deadlineAt, replaces: target?.id
         });
-        approved += 1;
+        // 撞上手写记忆：候选已作废 (approveCandidate)，计入丢弃。
+        if (memoryId) approved += 1;
+        else discarded += 1;
       } else {
         const settled = await settlePendingCandidate(env.DB, candidate, { status: "discarded", note: decisionNote }).run();
         if (settled.meta.changes) discarded += 1;
@@ -277,7 +289,7 @@ export function parseJudgeNote(note: string | null | undefined): JudgeNote | nul
 }
 
 export type UndoJudgeResult =
-  | { ok: true; status: "approved" | "discarded"; memoryId: string | null; restoredId?: string; candidate: MemoryCandidateRow | null }
+  | { ok: true; status: "approved" | "discarded" | "pending"; memoryId: string | null; restoredId?: string; candidate: MemoryCandidateRow | null }
   | { ok: false; httpStatus: 404 | 409; error: string };
 
 /**
@@ -297,6 +309,16 @@ export async function undoJudgeDecision(
   const decisionNote = `undo: ${candidate.decision_note}`;
 
   if (candidate.status === "discarded") {
+    // 因为已有手写记忆被自动作废的：撤回是人把它找回来的唯一入口 (审核页对放下的候选只有撤回)，但不替它执行，
+    // 只放回待审 (决定备注加 undo: 前缀、清掉指向手写记忆的 target)，批不批由人在审核页定 (显式批准照旧另存)。
+    // 夜审不再自动处理带 undo: 的待审候选 (runCandidateJudge)，不会又作废一遍来回。
+    if (isCoveredByHandWritten(candidate)) {
+      const reopened = await env.DB.prepare(`UPDATE memory_candidates SET status='pending', decision_note=?, target_memory_id=NULL,
+        updated_at=? WHERE namespace=? AND id=? AND status='discarded' AND decision_note IS ?`)
+        .bind(decisionNote, new Date().toISOString(), namespace, candidate.id, candidate.decision_note ?? null).run();
+      if (!reopened.meta.changes) return { ok: false, httpStatus: 409, error: "这条候选刚被改过，刷新后再试" };
+      return { ok: true, status: "pending", memoryId: null, candidate: await getMemoryCandidateById(env.DB, { namespace, id: candidate.id }) };
+    }
     if (candidate.source === "dream_delete" && candidate.target_memory_id) {
       const target = await env.DB.prepare("SELECT status FROM memories WHERE namespace = ? AND id = ?")
         .bind(namespace, candidate.target_memory_id)
@@ -305,13 +327,25 @@ export async function undoJudgeDecision(
         return { ok: false, httpStatus: 409, error: "要归档的那条记忆已经不在了，撤回不了" };
       }
     }
+    // 撤回一条放下的更新 / 归档提议等于替它执行；目标受保护 (置顶、手写、决定记录；改写时还有世界知识) 或已不在时
+    // 自动决定不能代人改它，要改请到记忆页手动改。
+    const kind = judgeKindFor(candidate.source);
+    if (kind !== "add") {
+      const blocked = autoRewriteBlock(await loadCandidateTarget(env, { ...candidate, namespace }), kind === "delete" ? "archive" : "update");
+      if (blocked) {
+        return { ok: false, httpStatus: 409, error: `${REWRITE_BLOCK_REASONS[blocked]}，撤回不了，请到记忆页手动改` };
+      }
+    }
     const memoryId = await approveCandidate(
       env,
       namespace,
       candidate,
       candidate.tags === null ? undefined : parseJsonArray(candidate.tags),
       parseJsonArray(candidate.source_message_ids),
-      "review"
+      "review",
+      undefined,
+      // 撤回是人点的「替它执行」：显式批准，撞上手写记忆时照旧另存一条。
+      { approval: "explicit" }
     );
     const updated = await updateMemoryCandidateStatus(env.DB, {
       namespace,

@@ -5,11 +5,13 @@ import { requireScope } from "../../auth/scopes";
 import { getOrCreateConversation } from "../../db/conversations";
 import { chatArchiveEnabled } from "../../db/chatArchive";
 import { saveIngestMessages } from "../../db/messages";
+import { confirmRecallInjection } from "../../gateway/handler";
 import { scheduleRollingAfterRequest } from "../../memory/rolling/inbox";
 import { runDailyMemoryDigest } from "../../memory/dailyDigest";
 import { writeDiaryAfterDream } from "../../memory/diaryWriter";
 import type { Env, KeyProfile } from "../../types";
 import { json, openAiError } from "../../utils/json";
+import { cleanMemoryWrite } from "../../utils/sanitize";
 import {
   readBoolean,
   readJsonObject,
@@ -50,7 +52,11 @@ export async function handleIngestMemories(
         handoff = undefined;
         console.warn("Resident letter exceeds current handoff limit; preserving raw ingest only");
       } else {
+        // The letter is written by the Resident's model: the same gate as an MCP handoff write. The raw message
+        // ingested below keeps the original text; only the current letter is cleaned.
         validateHandoff(handoffContent);
+        handoffContent = cleanMemoryWrite(handoffContent);
+        if (!handoffContent) handoff = undefined;
       }
     } catch (error) {
       if (error instanceof HandoffError) return openAiError(error.message, error.status);
@@ -69,6 +75,13 @@ export async function handleIngestMemories(
     archive: chatArchiveEnabled(env) && !source.startsWith("aelios-resident:")
   });
   scheduleRollingAfterRequest(env, ctx, namespace);
+  // A box turn that used an automatic recall (mode: "auto") confirms it here, once its reply exists.
+  // Only a receipt in this key's own write space counts; anything else is ignored.
+  const recallId = readString(body.recall_id);
+  if (recallId) {
+    await confirmRecallInjection(env, namespace, recallId, recallId)
+      .catch(() => console.error("automatic recall accounting failed"));
+  }
 
   if (handoff) {
     try {

@@ -1,14 +1,13 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { ADMIN_HTML } from '../src/api/admin/ui';
+import { ADMIN_APP_SCRIPT, ADMIN_HTML } from '../src/api/admin/ui';
 import { describeSettings } from '../src/gateway/settings';
 import type { Env } from '../src/types';
 
 function panel(preferences: Record<string, string> = {}) {
   const storage = new Map(Object.entries(preferences));
-  const script = ADMIN_HTML.match(/<script>\s*(function memoryAdmin\(\)[\s\S]*?)<\/script>/)![1];
-  const app = runInNewContext(`${script}\nmemoryAdmin()`, {
+  const app = runInNewContext(`${ADMIN_APP_SCRIPT}\nmemoryAdmin()`, {
     localStorage: { getItem: (key: string) => storage.get(key) ?? null,
       setItem: (key: string, value: string) => storage.set(key, value) },
     location: { origin: 'https://aelios.test' }, URLSearchParams,
@@ -325,7 +324,7 @@ test('every text field shows what clearing it will use in both languages', () =>
   }
   assert.match(ADMIN_HTML, /:aria-describedby="'default-' \+ item.name"/);
   assert.match(ADMIN_HTML, /x-text="[^"]*textSettingDefault\(item\)"/);
-  assert.equal(app.textSettingDefault(item(app, 'DREAM_MODEL')), 'workers-ai/@cf/zai-org/glm-4.7-flash');
+  assert.equal(app.textSettingDefault(item(app, 'DREAM_MODEL')), 'workers-ai/@cf/openai/gpt-oss-120b');
   assert.match(app.textSettingDefault(item(app, 'DREAM_MAX_TOKENS')), /Workers AI 8000 tokens, provider default elsewhere/);
   app.lang = 'zh';
   assert.match(app.textSettingDefault(item(app, 'DREAM_MAX_TOKENS')), /其他线路由模型决定/);

@@ -273,12 +273,35 @@ test("manual review preserves the signature and revisions; automated conflicts s
   assert.equal(rewritten.content, "咲咲平时叫我老公，场内叫先生。");
   assert.deepEqual([rewritten.authored_by, rewritten.response_tendency], ["旦九", "接住"]);
 
-  // Even a high model score cannot silently supersede it.
+  // Even a high model score cannot silently supersede it: clef is not asked, and the proposal is
+  // dropped with the reason rather than left pending forever.
   candidate("c-judge", "咲咲场内叫我先生，平时叫老公。", { source: "dream_update", fact_key: "boundary:naming" });
   clefAnswers.push({ grounded: 0.9, worth: 0.7 });
-  assert.equal((await runCandidateJudge(env, "default")).kept, 1);
+  const result = await runCandidateJudge(env, "default");
+  assert.deepEqual([result.discarded, result.kept, result.approved], [1, 0, 0]);
+  assert.equal(calls.length, 0);
   assert.equal(row("memories", newId).status, "active");
-  assert.equal(row("memory_candidates", "c-judge").status, "pending");
+  assert.equal(row("memories", newId).content, "咲咲平时叫我老公，场内叫先生。");
+  assert.equal(row("memory_candidates", "c-judge").status, "discarded");
+  assert.match(parseJudgeNote(row("memory_candidates", "c-judge").decision_note)?.reason ?? "", /手写/);
+});
+
+test("an update up to 200 characters can be approved; a longer one is refused", async () => {
+  // 2026-11-30: a ~140-character subscription line-up could not be approved at the old 120 limit.
+  memory("plans", "咲咲用 Claude Pro。", "fact:plans");
+  message("m1", "user", "我的订阅都换了。");
+  const state = "咲咲的订阅现状：" + "Claude 暂留 Pro、不升 Max，GPT 和 Grok 月底停。".repeat(5);
+  assert.ok([...state].length > 120 && [...state].length <= 200);
+  candidate("c-long", state, { source: "dream_update", fact_key: "fact:plans", target: "plans" });
+  const approved = await api("/v1/candidates/c-long/approve?namespace=default", "POST", { target_id: "plans" });
+  assert.equal(approved.status, 200);
+  assert.equal(row("memories", approved.body.data.memory_id).content, state);
+
+  memory("plans-2", "咲咲用 Gemini Pro。", "fact:plans-2");
+  candidate("c-too-long", "很".repeat(201), { source: "dream_update", fact_key: "fact:plans-2", target: "plans-2" });
+  const refused = await api("/v1/candidates/c-too-long/approve?namespace=default", "POST", { target_id: "plans-2" });
+  assert.notEqual(refused.status, 200);
+  assert.equal(row("memories", "plans-2").status, "active");
 });
 
 test("switched off, clef leaves every candidate waiting; old judge settings are dropped quietly", async () => {
@@ -436,7 +459,7 @@ test("remember, candidate judge and the review endpoint reuse a fact across diff
 
   message("m1", "user", "我上班日的早饭会喝一杯不加糖的豆浆。周末早上我喝甜豆浆。");
   candidate("extracted", "小林上班日早餐喝不加糖的豆浆。", { source: "dream_extract", fact_key: "weekday-soy" });
-  clefAnswers.push(yes(), { same_0: 0.98 });
+  clefAnswers.push(yes(), { same_0: 0.98, update_0: 0.02 });
   assert.equal((await runCandidateJudge(env, "default")).approved, 1);
   assert.equal(row("memory_candidates", "extracted").target_memory_id, id);
 
@@ -452,7 +475,7 @@ test("remember, candidate judge and the review endpoint reuse a fact across diff
   assert.equal(row("memory_lifecycle", id, "memory_id").last_injected_at, null);
 
   candidate("weekend", "小林周末早上喝甜豆浆。", { source: "dream_extract", fact_key: "breakfast-drink" });
-  clefAnswers.push(yes(), { same_0: 0.02 });
+  clefAnswers.push(yes(), { same_0: 0.02, update_0: 0.02 });
   assert.equal((await runCandidateJudge(env, "default")).approved, 1);
   const other = row("memory_candidates", "weekend").target_memory_id;
   assert.notEqual(other, id);

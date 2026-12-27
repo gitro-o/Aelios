@@ -1,3 +1,4 @@
+import { automaticRecall } from "./automaticRecall";
 import { listMessagesByNamespaceInRange } from "../../db/messages";
 import { countActiveMemoriesByType, countMemoryCandidates, getDailyLog, IMPORT_CANDIDATE_SOURCES, listGlossary, listPrecious } from "../../db/v2";
 import { getYesterdayDateLabel } from "../../memory/dreamDates";
@@ -12,8 +13,9 @@ import { searchMemories } from "../../memory/search";
 import { withImpressionDisclaimer } from "../../memory/impression";
 import { isV2Enabled, runRecall } from "../../memory/v2/recall";
 import { markRecallDelivered } from "../../memory/recallAccounting";
-import type { Env, KeyProfile } from "../../types";
+import type { AuthResult, Env, KeyProfile } from "../../types";
 import { json, openAiError } from "../../utils/json";
+import { neutralizeMemoryTags, neutralizeMemoryTagsDeep } from "../../utils/sanitize";
 import {
   namespaceMismatch,
   readBoolean,
@@ -41,6 +43,10 @@ export async function handleSearchMemories(request: Request, env: Env, profile: 
   const body = await readJsonObject(request);
   if (!body) return openAiError("Request body must be a JSON object", 400);
 
+  return searchBody(request, env, profile, body);
+}
+
+async function searchBody(request: Request, env: Env, profile: KeyProfile, body: Record<string, unknown>) {
   const query = readString(body.query) || "";
   if (!query) return openAiError("query is required", 400);
 
@@ -107,16 +113,19 @@ export async function handleSearchMemories(request: Request, env: Env, profile: 
 }
 
 
-export async function handleRecallMemories(request: Request, env: Env, profile: KeyProfile): Promise<Response> {
+export async function handleRecallMemories(request: Request, env: Env, profile: KeyProfile,
+  route?: { auth: AuthResult; ctx: ExecutionContext }): Promise<Response> {
   const scopeError = requireScope(profile, "memory:read");
   if (scopeError) return scopeError;
 
-  if (!isV2Enabled(env)) {
-    return handleSearchMemories(request, env, profile);
-  }
-
   const body = await readJsonObject(request);
   if (!body) return openAiError("Request body must be a JSON object", 400);
+  // Without v2 an automatic request gets the legacy search, which older clients already render.
+  if (body.mode === "auto" && isV2Enabled(env)) {
+    if (!route) return openAiError("Automatic recall requires an authenticated route", 403);
+    return automaticRecall(env, route.auth, route.ctx, body);
+  }
+  if (!isV2Enabled(env)) return searchBody(request, env, profile, body);
 
   const query = readString(body.query) || "";
   if (!query) return openAiError("query is required", 400);
@@ -142,9 +151,11 @@ export async function handleRecallMemories(request: Request, env: Env, profile: 
     include_history: includeHistory
   });
   await markRecallDelivered(env, namespace, result).catch(() => console.error("memory recall accounting failed"));
+  // /v1/memory/recall answers a model's search (the Resident's memory_recall tool puts hits straight into its context);
+  // the admin page edits through /v1/memory and searches through /v1/memory/search, which keep the stored text.
   const data = result.hits.map((h) => ({
     id: h.id,
-    content: h.content,
+    content: neutralizeMemoryTags(h.content),
     type: h.type,
     score: h.score,
     importance: 0.5,
@@ -159,7 +170,7 @@ export async function handleRecallMemories(request: Request, env: Env, profile: 
   let prompt: string | undefined;
   if (includePrompt && result.evidence) {
     prompt = [`[原文状态 ${result.evidence.status}]`, ...result.evidence.messages.map(message =>
-      `[${message.created_at}][${message.role}] ${message.text}`)].join("\n");
+      `[${message.created_at}][${message.role}] ${neutralizeMemoryTags(message.text)}`)].join("\n");
   } else if (includePrompt && data.length > 0) {
     const promptRecords: MemoryApiRecord[] = data.map((d) => ({
       id: d.id,
@@ -184,11 +195,11 @@ export async function handleRecallMemories(request: Request, env: Env, profile: 
     }));
     const patch = formatMemoryPatch(promptRecords);
     const extraLines = [
-      ...result.glossary_hits.map((g) => `- [glossary] ${g.term}: ${g.definition}`),
+      ...result.glossary_hits.map((g) => neutralizeMemoryTags(`- [glossary] ${g.term}: ${g.definition}`)),
       // #35: 周块跟命中平行注入。标出周次和起止日期，让模型知道这是那一整段时间的概貌，
       // 不是又一条碎片。
       ...result.week_blocks.map(
-        (b) => `- [周记 ${b.week} ${b.start_date}~${b.end_date}] ${b.title}：${b.summary}`
+        (b) => neutralizeMemoryTags(`- [周记 ${b.week} ${b.start_date}~${b.end_date}] ${b.title}：${b.summary}`)
       )
     ];
     if (extraLines.length > 0) {
@@ -201,8 +212,8 @@ export async function handleRecallMemories(request: Request, env: Env, profile: 
   return json({
     data,
     // #35: 周块与 data 平行下发，不混进 data —— 它是上下文块，不是命中。
-    ...(result.evidence ? {evidence: result.evidence} : {}),
-    week_blocks: result.week_blocks,
+    ...(result.evidence ? {evidence: neutralizeMemoryTagsDeep(result.evidence)} : {}),
+    week_blocks: neutralizeMemoryTagsDeep(result.week_blocks),
     meta: {
       namespace,
       backend: "v2-recall",
@@ -255,7 +266,9 @@ export async function handleMemoryBoot(request: Request, env: Env): Promise<Resp
   return json({
     data: {
       namespace,
-      daily_log: dailyLog ? withImpressionDisclaimer({ ...dailyLog }) : dailyLog,
+      // The diary goes into the Resident's system prompt; nothing edits it from here (precious and glossary below are
+      // listed for the admin page and keep their stored text).
+      daily_log: dailyLog ? neutralizeMemoryTagsDeep(withImpressionDisclaimer({ ...dailyLog })) : dailyLog,
       precious,
       glossary,
       today_messages: todayMessages,

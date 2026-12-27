@@ -8,6 +8,7 @@ export const ADMIN_SCRIPT_MEMORIES = String.raw`    async reloadAll() {
       if (this.page === 'diary') tasks.push(this.loadDiary());
       if (this.page === 'memory' && this.moreView === 'world') tasks.push(this.loadWorldFacts());
       if (this.page === 'memory' && this.moreView === 'notebook') tasks.push(this.loadNotebook());
+      if (this.page === 'memory' && this.moreView === 'journal') tasks.push(this.loadJournal());
       if (this.page === 'memory' && this.moreView === 'handoff') tasks.push(this.loadHandoff());
       if (this.page === 'transfer') tasks.push(this.loadTransferInfo(), this.loadImportBatches());
       if (this.page === 'review' && this.reviewTab === 'import') tasks.push(this.loadImportBatches(), this.loadImportCandidates(true));
@@ -279,18 +280,29 @@ export const ADMIN_SCRIPT_MEMORIES = String.raw`    async reloadAll() {
         : (item.status === 'approved' ? this.L('记住了', 'remembered') : this.L('放下了', 'let go'));
       return (item.judged_by || this.L('代审', 'auto')) + ' · ' + verdict;
     },
+    // 撤回后放回待审的「已有手写记忆」候选：原因备注 (undo: …提议作废) 不能原样显示，人会以为还作废着。
+    reopenedFromHandWritten(candidate) {
+      const note = String(candidate.decision_note || '');
+      return candidate.status === 'pending' && note.indexOf('undo: ') === 0 && note.indexOf('这件事已经有一条手写记忆') >= 0;
+    },
+    // 因为已有手写记忆被自动作废的，撤回只放回待审、不替它记下 (服务端 isCoveredByHandWritten)。
+    coveredByHandWritten(item) {
+      return item.status === 'discarded' && String(item.reason || '').indexOf('这件事已经有一条手写记忆') >= 0;
+    },
     judgeUndoLabel(item) {
+      if (this.coveredByHandWritten(item)) return this.L('撤回，放回待审', 'Undo: back to review');
       if (item.source === 'dream_delete') return item.status === 'approved' ? this.L('撤回，放回来', 'Undo: restore it') : this.L('撤回，归档它', 'Undo: archive it');
       return item.status === 'approved' ? this.L('撤回，不记了', 'Undo: forget it') : this.L('撤回，记下来', 'Undo: remember it');
     },
     async undoJudgeDecision(item) {
       try {
-        await this.request(this.withNamespace('/v1/candidates/' + encodeURIComponent(item.id) + '/undo'), {
+        const result = await this.request(this.withNamespace('/v1/candidates/' + encodeURIComponent(item.id) + '/undo'), {
           method: 'POST',
           body: JSON.stringify({})
         });
-        await Promise.all([this.loadJudgeDecisions(), this.loadMemories(), this.loadBoot()]);
-        this.notify(this.L('已撤回', 'Undone'));
+        const reopened = result && result.data && result.data.status === 'pending';
+        await Promise.all([this.loadJudgeDecisions(), this.loadMemories(), this.loadBoot()].concat(reopened ? [this.loadCandidates()] : []));
+        this.notify(reopened ? this.L('已放回待审，批不批由你定', 'Back in review for you to decide') : this.L('已撤回', 'Undone'));
       } catch (error) {
         this.notify(error.message);
       }
@@ -307,12 +319,16 @@ export const ADMIN_SCRIPT_MEMORIES = String.raw`    async reloadAll() {
       item.sources = null;
       return item;
     },
+    // 「全部」不含世界知识 (它有单独一页)；选了某一类就只列那一类。
+    memoryTypeParam() {
+      return this.memoryType && this.memoryType !== 'all' ? '&type=' + encodeURIComponent(this.memoryType) : '&exclude_type=world_fact';
+    },
     async loadMemories() {
       const revision = this.spaceRevision;
       const listRevision = ++this.memoriesRevision;
       this.memoriesLoadingMore = false;
       try {
-        const typeParam = this.memoryType && this.memoryType !== 'all' ? '&type=' + encodeURIComponent(this.memoryType) : '';
+        const typeParam = this.memoryTypeParam();
         const path = '/v1/memory?status=active&limit=100' + typeParam;
         const data = await this.request(this.withNamespace(path));
         if (revision !== this.spaceRevision || listRevision !== this.memoriesRevision) return;
@@ -331,7 +347,7 @@ export const ADMIN_SCRIPT_MEMORIES = String.raw`    async reloadAll() {
       const listRevision = this.memoriesRevision;
       this.memoriesLoadingMore = true;
       try {
-        const typeParam = this.memoryType && this.memoryType !== 'all' ? '&type=' + encodeURIComponent(this.memoryType) : '';
+        const typeParam = this.memoryTypeParam();
         const path = '/v1/memory?status=active&limit=100' + typeParam + '&cursor=' + encodeURIComponent(this.memoriesCursor);
         const data = await this.request(this.withNamespace(path));
         if (revision !== this.spaceRevision || listRevision !== this.memoriesRevision) return;
@@ -384,6 +400,8 @@ export const ADMIN_SCRIPT_MEMORIES = String.raw`    async reloadAll() {
         this.loadHandoff();
       } else if (this.moreView === 'notebook') {
         this.loadNotebook();
+      } else if (this.moreView === 'journal') {
+        this.loadJournal();
       } else if (this.moreView === 'important') {
         this.loadMemories();
       } else {
@@ -848,6 +866,59 @@ export const ADMIN_SCRIPT_MEMORIES = String.raw`    async reloadAll() {
         this.notify(error.message);
       }
     },
+    journalPath(offset, filter) {
+      const params = ['limit=50', 'offset=' + offset];
+      if (filter.q) params.push('q=' + encodeURIComponent(filter.q));
+      if (filter.from) params.push('from=' + encodeURIComponent(filter.from));
+      if (filter.to) params.push('to=' + encodeURIComponent(filter.to));
+      return this.withNamespace('/v1/journal?' + params.join('&'));
+    },
+    // more 为 true 时用上一次成功列出的条件接着往下翻；否则按输入框里现在的搜索词和日期从头列。
+    async loadJournal(more) {
+      const revision = this.spaceRevision;
+      const filter = more ? this.journalApplied : { q: this.journalQuery.trim(), from: this.journalFrom, to: this.journalTo };
+      const offset = more ? this.journalNextOffset || 0 : 0;
+      this.journalLoading = true;
+      try {
+        const data = await this.request(this.journalPath(offset, filter));
+        if (revision !== this.spaceRevision) return;
+        const rows = data.data || [];
+        if (more) {
+          // 翻页期间别处新写了一条，下一页会重出上一页最后一条：按 id 去掉已有的。
+          const seen = {};
+          this.journalItems.forEach(function(entry) { seen[entry.id] = true; });
+          this.journalItems = this.journalItems.concat(rows.filter(function(entry) { return !seen[entry.id]; }));
+        } else {
+          this.journalItems = rows;
+          this.journalApplied = filter;
+        }
+        this.journalNextOffset = data.paging && data.paging.has_more ? data.paging.next_offset : null;
+        this.journalLoaded = true;
+      } catch (error) {
+        if (revision !== this.spaceRevision) return;
+        this.notify(error.message);
+      } finally {
+        if (revision === this.spaceRevision) this.journalLoading = false;
+      }
+      this.icons();
+    },
+    clearJournalFilter() {
+      this.journalQuery = ''; this.journalFrom = ''; this.journalTo = '';
+      this.loadJournal();
+    },
+    async removeJournalEntry(item) {
+      const preview = String(item.content || '').slice(0, 30);
+      if (!window.confirm(this.L('确认删除 ' + item.entry_date + ' 的这条手记？「' + preview + '…」删了找不回来。', 'Delete this journal entry from ' + item.entry_date + '? “' + preview + '…” cannot be restored.'))) return;
+      try {
+        await this.request(this.withNamespace('/v1/journal/' + encodeURIComponent(item.id)), { method: 'DELETE' });
+        this.journalItems = this.journalItems.filter(function(entry) { return entry.id !== item.id; });
+        // 删掉的那条原本占着一个位置，下一页要往前挪一位，不然会漏掉一条。
+        if (this.journalNextOffset !== null) this.journalNextOffset = Math.max(0, this.journalNextOffset - 1);
+        this.notify(this.L('这条手记已删除', 'Journal entry deleted'));
+      } catch (error) {
+        this.notify(error.message);
+      }
+    },
     async clearNotebook() {
       if (this.notebookPages.length === 0) return;
       if (!window.confirm(this.L('确认清空小本本？「' + this.namespace + '」里的 ' + this.notebookPages.length + ' 页会全部删掉，找不回来。', 'Clear the notebook? All ' + this.notebookPages.length + ' pages in “' + this.namespace + '” will be deleted for good.'))) return;
@@ -925,6 +996,7 @@ export const ADMIN_SCRIPT_MEMORIES = String.raw`    async reloadAll() {
       }
     },
     go(id) {
+      this.stopDiaryPolling();
       this.stopDreamPolling();
       this.navOpen = false;
       // 星图是独立的 Three.js 页面，跳过去，不嵌在这里

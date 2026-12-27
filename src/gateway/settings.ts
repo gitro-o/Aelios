@@ -1,3 +1,4 @@
+import { parseUnitScore } from "../utils/parse";
 import type { Env } from "../types";
 import { DEFAULT_DREAM_MODEL, MAX_OUTPUT_LIMIT, readDreamMaxTokens, WORKERS_AI_OUTPUT_LIMIT } from "../memory/dreamDefaults";
 
@@ -30,7 +31,9 @@ export const SETTING_GROUPS_EN: Record<string, string> = {
 };
 export const SETTINGS: SettingSpec[] = [
   { group: "记忆召回", name: "MEMORY_LIFECYCLE_ENABLED", label: "记忆库 v2 总闸", labelEn: "Use memory store v2", hint: "默认开。关掉回退旧路径，v2 的 boot 和召回工具会直接回未启用，不碰 v2 表", hintEn: "On by default. Off falls back to the old path: v2 boot and the recall tools reply “not enabled” and leave the v2 tables untouched.", kind: "switch", defaultOn: true },
-  { group: "记忆召回", name: "RECALL_RERANK_MIN_SCORE", blankDefault: "0.25", label: "原文重排分数下限", labelEn: "Minimum rerank score", hint: "默认 0.25，低于此值不注入。只是初始值，请结合下方召回记录调整；分数不是正确率，不同模型不可直接比较", hintEn: "Default 0.25. Below this, nothing is brought into the chat. Only a starting point: tune it against the recall log below. The score is not accuracy, and scores from different models can't be compared." },
+  { group: "记忆召回", name: "RECALL_LEXICAL_ANCHORS", label: "专名优先召回", labelEn: "Prioritize names in recall", hint: "默认关，实验性：未登记的名字靠文字规则识别，已知会把普通词当成名字，建议先别开。网关、住户 REST 和 MCP 先选正常命中，有余量时最多补一条低分结果。稀有专名须有记忆佐证，黑话正名或别名须独立出现且至少三个字符。补位卡还要过下方补位下限。", hintEn: "Off by default and experimental: unregistered names are guessed from wording, and ordinary words are known to pass as names, so leave it off for now. Gateway, REST and MCP can append one low-scoring result if space remains after regular hits. Rare names need evidence in the memory. Glossary terms and aliases need a clear boundary and at least three characters. The backup card also has to clear the backup floor below.", kind: "switch", defaultOn: false },
+  { group: "记忆召回", name: "RECALL_LEXICAL_ANCHOR_MIN_SCORE", blankDefault: "0.05", label: "专名补位分数下限", labelEn: "Minimum score for the name backup slot", hint: "填 0 到 1，默认 0.05。开启专名优先召回后，补位看原始重排分。重排失败或超时时不补位。", hintEn: "Enter 0 to 1. The default is 0.05. Name backups use the raw reranker score and are skipped if reranking fails or times out." },
+  { group: "记忆召回", name: "RECALL_RERANK_MIN_SCORE", blankDefault: "0.25", label: "原文重排分数下限", labelEn: "Minimum rerank score", hint: "默认 0.25，专名优先以外的候选低于此值不注入。只是初始值，请结合下方召回记录调整；分数不是正确率，不同模型不可直接比较", hintEn: "Default 0.25. Only prioritized names may pass below this score. Only a starting point: tune it against the recall log below. The score is not accuracy, and scores from different models can't be compared." },
   { group: "记忆召回", name: "RECALL_RERANK_TIMEOUT_MS", blankDefault: "1500", label: "原文重排最多等多久（毫秒）", labelEn: "Rerank timeout (ms)", hint: "默认 1500，上限 5000。超时改走词面 top-1，聊天继续；迟到结果会丢弃，但 CF 调用可能仍会完成并计费", hintEn: "Default 1500, max 5000. On timeout it uses the top keyword match and the chat carries on. Late results are dropped, but the Cloudflare call may still finish and be billed." },
   { group: "记忆召回", name: "MEMORY_RERANKER_MODEL", blankDefault: "@cf/baai/bge-reranker-base", label: "原文重排模型", labelEn: "Rerank model", hint: "默认 @cf/baai/bge-reranker-base，通过 Worker 的 AI 绑定调用。所有来源一次批量打分，不生成记忆正文。失败时回落词面命中，不补调 LLM", hintEn: "Default @cf/baai/bge-reranker-base, called through the Worker's AI binding. Scores all sources in one batch and writes no memory text. If it fails, keyword matches are used; no LLM is called instead." },
   { group: "记忆召回", name: "MEMORY_FILTER_MAX_OUTPUT", blankDefault: "2", label: "每次注入几条记忆", labelEn: "Memories brought into each chat", hint: "日常建议 1–2 条；显式搜索不受影响。0 表示本轮不注入", hintEn: "1–2 is enough for everyday chat. Explicit searches aren't affected. 0 brings none in this turn.", common: true },
@@ -77,8 +80,8 @@ export const SETTINGS: SettingSpec[] = [
     name: "ROLLING_DREAM",
     label: "白天整理",
     labelEn: "Daytime Dream",
-    hint: "默认开。每攒够一段对话（默认 10 条或 8000 字），Clef Flash 先筛选，Dream 模型再生成候选。同一事项的明确决定保留当天最后一次确认，等夜间审核。关闭后，所有对话留给夜间整理。使用 chatgpt/... 时，白天和夜里共用套餐额度。免费档的 Workers AI 每天共享 1 万 neurons。",
-    hintEn: "On by default. Clef Flash screens each stretch of chat (10 messages or 8,000 characters by default), and the Dream model drafts candidates. Explicit decisions on the same subject retain the day's last confirmation for nightly review. When off, chats wait for the nightly run. The chatgpt/... route shares the plan quota across daytime and nightly calls. Workers Free shares a daily budget of 10,000 neurons.",
+    hint: "默认开。每攒够一段对话（默认 10 条或 8000 字），Clef 先筛选，Dream 模型再生成候选。同一事项的明确决定保留当天最后一次确认，等夜间审核。关闭后，所有对话留给夜间整理。使用 chatgpt/... 时，白天和夜里共用套餐额度。免费档的 Workers AI 每天共享 1 万 neurons。",
+    hintEn: "On by default. Clef screens each stretch of chat (10 messages or 8,000 characters by default), and the Dream model drafts candidates. Explicit decisions on the same subject retain the day's last confirmation for nightly review. When off, chats wait for the nightly run. The chatgpt/... route shares the plan quota across daytime and nightly calls. Workers Free shares a daily budget of 10,000 neurons.",
     kind: "switch",
     defaultOn: true,
     common: true
@@ -161,6 +164,18 @@ export const SETTINGS: SettingSpec[] = [
   { group: "模型与线路", name: "AI_GATEWAY_ID", blankDefault: ["用上游地址中的网关，否则用 default", "Gateway in the upstream URL, otherwise default"], label: "AI Gateway ID", labelEn: "AI Gateway ID", hint: "留空用账户的默认网关（default）。填了，聊天和夜整都走这个网关：Claude 的请求在 cf-aig-gateway-id 头里带上它，其余线路写进网关地址。自定义 Provider 和动态路由建在哪个网关上就填哪个。上游地址贴的是带网关的完整地址时，以地址里的为准", hintEn: "Blank uses the account's default gateway (default). Filled in, chats and the nightly run all use this gateway: Claude requests name it in the cf-aig-gateway-id header, the other routes put it in the gateway URL. Custom providers and dynamic routes need the gateway they were created on. A full gateway URL pasted as the upstream wins over this.", upstream: true },
   { group: "模型与线路", name: "PLACEMENT_REGION", blankDefault: ["按请求入口就近运行", "Run near the incoming request"], label: "Worker 运行地区", labelEn: "Where the Worker runs", hint: "填云服务商的区域，写成 服务商:区域，比如 aws:ap-southeast-1（新加坡）、aws:ap-northeast-1（东京）、aws:us-east-1（美东）、gcp:asia-east1、azure:southeastasia。Aelios 就在离那里最近的 Cloudflare 机房跑。下次 npm run deploy 时才生效，部署脚本从这里读出来写进那次部署；留空就是请求从哪进来就在哪跑", hintEn: "A cloud region as provider:region, such as aws:ap-southeast-1 (Singapore), aws:ap-northeast-1 (Tokyo), aws:us-east-1 (US East), gcp:asia-east1 or azure:southeastasia. Aelios then runs in the Cloudflare data center closest to it. Takes effect on the next npm run deploy: the deploy script reads it from here. Blank: it runs wherever each request comes in.", upstream: true },
   { group: "模型与线路", name: "UPSTREAM_STRIP_TOOL_FIELDS", blankDefault: ["按线路自动识别", "Learn per route"], label: "始终剥离的工具字段", labelEn: "Tool fields to always strip", hint: "逗号分隔，例如 eager_input_streaming,cache_control。填上就每次先剥，不再等上游那次 400。留空则按线路学习：只在被拒一次后自动剥离（换 isolate 会重学一次），接受该字段的上游不受影响。工具的身份字段 name/description/input_schema/type 会被拒绝", hintEn: "Comma-separated, e.g. eager_input_streaming,cache_control. Fields listed here are stripped every time, without waiting for the upstream to reject them with a 400. Blank: learned per route, stripping a field only after one rejection (relearned on a new isolate); upstreams that accept it are unaffected. Tool identity fields name/description/input_schema/type are refused." },
+  { group: "模型与线路", name: "GEMINI_NATIVE_ENABLED", label: "Gemini 原生通道", labelEn: "Gemini native channel",
+    hint: "默认关闭。打开后，聊天网关发往 Google AI Studio 的 Gemini 请求使用原生 GenerateContent 接口。",
+    hintEn: "Off by default. When enabled, chat completions for Gemini on Google AI Studio use the native GenerateContent API.",
+    kind: "switch", defaultOn: false },
+  { group: "模型与线路", name: "GEMINI_SAFETY_SETTINGS", label: "Gemini 安全过滤设置", labelEn: "Gemini safety settings",
+    hint: "填 unset 或留空时使用 Google 默认设置。填 off 时请求将五类可配置的过滤阈值设为 BLOCK_NONE。",
+    hintEn: "Use unset or leave blank for Google's defaults. Use off to request BLOCK_NONE for the five configurable categories.",
+    under: "GEMINI_NATIVE_ENABLED", blankDefault: "unset" },
+  { group: "模型与线路", name: "GEMINI_WIRE_ESCAPE", label: "Gemini 请求体 Unicode 转义", labelEn: "Gemini request Unicode escaping",
+    hint: "默认关闭。打开后，原生请求 JSON 用 \\uXXXX 转义表示非 ASCII 字符，解析后还原原文。适用于链路存在 UTF-8 编码兼容问题时。",
+    hintEn: "Off by default. Uses \\uXXXX escapes for non-ASCII characters in native request JSON. Parsing restores the original text. Enable when the transport mishandles raw UTF-8.",
+    kind: "switch", defaultOn: false, under: "GEMINI_NATIVE_ENABLED" },
   { group: "模型与线路", name: "VISION_MODEL", blankDefault: ["按导盲犬聊天线路选模型", "Use guide-dog chat routing"], label: "看图模型", labelEn: "Model for images" },
   { group: "模型与线路", name: "CHAT_MODEL", blankDefault: ["导盲犬需要配置聊天模型", "Guide-dog needs a chat model"], inheritFrom: "DEFAULT_UPSTREAM_MODEL", label: "导盲犬入口的模型", labelEn: "Model for the guide-dog endpoint", hint: "只给 /v1/guide-dog 用，聊天走网关身份", hintEn: "Only used by /v1/guide-dog. Chats go through the gateway's assistant setup." },
   { group: "模型与线路", name: "PUBLIC_MODEL_NAME", blankDefault: "companion", label: "导盲犬对外显示的模型名", labelEn: "Model name the guide-dog endpoint shows" },
@@ -190,13 +205,14 @@ export const SECRET_SPECS: { name: string; label: string; labelEn: string }[] = 
   { name: "MEMORY_MCP_API_KEY", label: "MCP 密钥", labelEn: "MCP key" },
   { name: "GUIDE_DOG_API_KEY", label: "导盲犬密钥", labelEn: "Guide-dog endpoint key" },
   { name: "CLOUDFLARE_API_TOKEN", label: "CF 令牌（网关上游就靠它，一把管所有）", labelEn: "Cloudflare API token (all upstream calls use this one token)" },
+  { name: "GEMINI_API_KEY", label: "Gemini API Key（直连 Google AI Studio 的原生通道用）", labelEn: "Gemini API key (for the direct Google AI Studio native route)" },
   { name: "CF_AIG_TOKEN", label: "AI Gateway 认证令牌（网关开了 authenticated gateway 才要）", labelEn: "AI Gateway auth token (only if the gateway has Authenticated Gateway on)" },
   { name: "GITHUB_DAILY_TOKEN", label: "GitHub 日档只读 PAT", labelEn: "Read-only GitHub PAT for the archive" },
   { name: "AELIOS_UPDATE_GITHUB_TOKEN", label: "一键更新的 GitHub Token", labelEn: "GitHub token for updates" },
   { name: "AELIOS_UPDATE_DEPLOY_HOOK", label: "一键更新的重试链接", labelEn: "Deploy Hook for update retries" }
 ];
 
-export function validateSettings(value: unknown): Record<string, string> {
+export function validateSettings(value: unknown, mode: "read" | "write" = "write"): Record<string, string> {
   if (value === undefined) return {};
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error("settings must be an object");
   const out: Record<string, string> = {};
@@ -207,6 +223,17 @@ export function validateSettings(value: unknown): Record<string, string> {
     const trimmed = raw.trim();
     if (!trimmed) continue;
     if (trimmed.length > 512) throw new Error(`${name}: value too long`);
+    if (name === "RECALL_LEXICAL_ANCHOR_MIN_SCORE" && parseUnitScore(trimmed) === undefined) {
+      // Older builds accepted arbitrary text. Keep the rest of a saved config readable.
+      if (mode === "read") continue;
+      throw new Error(`${name}: enter a decimal number from 0 to 1`);
+    }
+    if (name === "GEMINI_SAFETY_SETTINGS") {
+      const mode = trimmed.toLowerCase();
+      if (mode !== "unset" && mode !== "off") throw new Error(`${name}: use "unset" or "off"`);
+      out[name] = mode;
+      continue;
+    }
     if (name === "PLACEMENT_REGION" && !PLACEMENT_REGION_RE.test(trimmed)) {
       throw new Error(`${name}: write it as provider:region, such as aws:ap-southeast-1`);
     }

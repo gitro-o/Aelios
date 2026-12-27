@@ -1,20 +1,21 @@
 import { getMemoryById } from "../db/memories";
 import type { MemoryCandidateRow } from "../db/v2/candidates";
-import { isHandAuthorSource } from "../db/v2/memories";
 import { candidateApprovalWrite, settlePendingCandidate } from "../db/v2/candidateReview";
 import type { Env, MemoryRecord, MessageRecord } from "../types";
 import { approveCandidate } from "./candidateApproval";
+import { isWorldKnowledge } from "./canonicalTypes";
 import { classifyDreamOperation, CLEF_REVIEW_TIMEOUT_MS } from "./clefJudge";
 import { isScopedDecisionRecord } from "./currentState/store";
 import { DreamModelTimeoutError, withDreamModelDeadline } from "./dream/modelCall";
-import { isExplicitMemory, parseOrigin } from "./provenance";
+import { parseOrigin } from "./provenance";
+import { isHandWrittenMemory, REWRITE_BLOCK_REASONS } from "./rewriteGuard";
 import type { DreamSpeakers } from "./speakers";
 
 const ACTION_SOURCES = { add: "dream_add", update: "dream_update", archive: "dream_delete" };
 
 function isWritableTarget(memory: MemoryRecord, revision: string): boolean {
   return memory.status === "active" && memory.version_status !== "superseded" && !memory.pinned &&
-    memory.updated_at === revision && !isExplicitMemory(memory) && !isHandAuthorSource(memory.source) &&
+    memory.updated_at === revision && !isHandWrittenMemory(memory) &&
     !isScopedDecisionRecord(memory);
 }
 
@@ -31,7 +32,7 @@ export async function keepOperationAsNewMemory(
   const write = candidateApprovalWrite(env.DB, candidate, { source, target: null, note: input.note });
   return approveCandidate(env, candidate.namespace, {
     ...candidate, source, fact_key: null, target_memory_id: null
-  }, input.tags, input.sourceIds, input.reviewer, write, { mode: "save_new" });
+  }, input.tags, input.sourceIds, input.reviewer, write, { approval: "explicit", mode: "save_new" });
 }
 
 export async function reviewDreamOperation(
@@ -73,16 +74,24 @@ export async function reviewDreamOperation(
 
   const target = action === "add" ? null : old;
   if (action !== "add" && (!target || !writable)) return hold("operation_target_unavailable");
+  // 世界知识只许自动归档、不许自动改写 (它的内容只由自己的通道更新)：判成改写就丢掉这条提议，不留待审、不再审。
+  if (action === "update" && target && isWorldKnowledge(target)) {
+    const result = await settlePendingCandidate(db, candidate, {
+      status: "discarded", note: `${judgePrefix}${REWRITE_BLOCK_REASONS.target_world_fact}，提议作废`
+    }).run();
+    return result.meta.changes ? "discarded" : "kept";
+  }
   if (action === "update" && target?.content.trim() === candidate.content.trim()) return hold("operation_uncertain");
   const source = ACTION_SOURCES[action];
   const write = candidateApprovalWrite(db, candidate, {
     source, target, note: `${judgePrefix}Classified unfamiliar Dream operation as ${action} based on the cited messages.`
   });
   try {
-    await approveCandidate(env, namespace, {
+    const memoryId = await approveCandidate(env, namespace, {
       ...candidate, source, fact_key: null, target_memory_id: target?.id ?? null
-    }, tags, sourceIds, "judge", write, { evidence: messages });
-    return "approved";
+    }, tags, sourceIds, "judge", write, { approval: "automatic", evidence: messages });
+    // 判成新增、撞上一条手写记忆：候选已作废 (approveCandidate)。
+    return memoryId ? "approved" : "discarded";
   } catch (error) {
     console.warn("candidate judge: classified operation write failed", { namespace, id, error });
     return hold("operation_write_failed", "failed");
